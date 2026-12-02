@@ -1400,11 +1400,22 @@ body {
 }
 
 .docx-paper-host .docx-wrapper > section.docx {
-  background: #ffffff !important;
-  color: #111827 !important;
+  background-color: #ffffff;
+  color: #000000;
+  font-family: var(--docx-doc-default-font, 'Times New Roman', 'SimSun', '宋体', serif);
+  font-size: var(--docx-doc-default-size, 10.5pt);
+  line-height: 1.15;
+  -webkit-font-smoothing: auto;
   box-shadow: var(--paper-shadow) !important;
   margin: 0 !important;
   overflow: hidden;
+}
+
+/* Keep trailing / consecutive spaces (Word aligns underlines and columns with them) */
+.docx-paper-host .docx-wrapper .docx span {
+  white-space: break-spaces;
+  overflow-wrap: break-word;
+  text-decoration-skip-ink: none;
 }
 
 .docx-paper-host.docx-paginated .docx-wrapper > section.docx {

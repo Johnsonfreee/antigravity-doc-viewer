@@ -1,6 +1,11 @@
 import { renderAsync } from 'docx-preview';
 import type { ViewerMcpClient } from '../mcpClient';
 import { base64ToUint8Array, type OutlineNode } from './pdfViewer';
+import {
+  applyWordFidelityStyles,
+  preprocessDocxForWordFidelity,
+  waitForWordFidelityFonts,
+} from './docxWordFidelity';
 
 export type OfficeViewMode = 'print' | 'edit' | 'compare';
 
@@ -97,26 +102,40 @@ function splitTableForOverflow(
   currentArticle: HTMLElement,
   maxArticleHeight: number,
 ): HTMLTableElement | null {
-  const rows = Array.from(table.rows);
+  const tbody = table.tBodies[0] || table;
+  const rows = Array.from(tbody.children).filter((el): el is HTMLTableRowElement => el.tagName === 'TR');
   if (rows.length < 2) return null;
 
-  const parentSection = currentArticle.closest('section')!;
-  const tbody = table.tBodies[0] || table;
-  const allRows = Array.from(tbody.children).filter((el): el is HTMLTableRowElement => el.tagName === 'TR');
-  if (allRows.length < 2) return null;
+  // A split before row i is only safe if no cell of an earlier row spans down into row i.
+  const safe: boolean[] = [];
+  let reach = -1;
+  rows.forEach((tr, i) => {
+    safe[i] = reach < i;
+    for (const cell of Array.from(tr.cells)) {
+      if (cell.rowSpan > 1) reach = Math.max(reach, i + cell.rowSpan - 1);
+    }
+  });
 
-  // Binary / incremental fit: remove rows from the bottom until table fits or 1 row remains
-  const overflowRows: HTMLTableRowElement[] = [];
-  while (allRows.length > 1 && parentSection.scrollHeight > 0 && currentArticle.scrollHeight > maxArticleHeight) {
-    const popped = allRows.pop()!;
-    tbody.removeChild(popped);
-    overflowRows.unshift(popped);
+  const moved: HTMLTableRowElement[] = [];
+  let k = rows.length;
+  while (k > 1) {
+    k--;
+    tbody.removeChild(rows[k]);
+    moved.unshift(rows[k]);
+    if (safe[k] && currentArticle.scrollHeight <= maxArticleHeight) break;
   }
 
-  if (overflowRows.length === 0) return null;
-  if (allRows.length === 1 && currentArticle.children.length > 1 && currentArticle.scrollHeight > maxArticleHeight) {
-    // Even 1 row didn't fit alongside earlier paragraphs: restore all rows and move entire table to next page
-    for (const r of overflowRows) tbody.appendChild(r);
+  const restoreAll = () => {
+    for (const r of moved) tbody.appendChild(r);
+  };
+
+  if (moved.length === 0 || !safe[k]) {
+    restoreAll();
+    return null;
+  }
+  if (k === 1 && currentArticle.children.length > 1 && currentArticle.scrollHeight > maxArticleHeight) {
+    // Even the first row does not fit next to earlier blocks: move the whole table to the next page.
+    restoreAll();
     return null;
   }
 
@@ -127,15 +146,15 @@ function splitTableForOverflow(
   if (colgroup) nextTable.appendChild(colgroup.cloneNode(true));
   if (table.tHead) nextTable.appendChild(table.tHead.cloneNode(true));
   const nextTbody = document.createElement('tbody');
-  for (const r of overflowRows) nextTbody.appendChild(r);
+  for (const r of moved) nextTbody.appendChild(r);
   nextTable.appendChild(nextTbody);
   return nextTable;
 }
 
 /**
- * Splits oversized single-section docx-preview output into discrete A4 paper pages
- * so documents without explicit `<w:lastRenderedPageBreak/>` (common in WPS/Word XML)
- * paginate accurately like a real desktop Office viewer.
+ * Keeps Word's native pagination (docx-preview already splits on explicit / last-rendered page
+ * breaks) and only re-flows a page when its content genuinely overflows the A4 sheet, so documents
+ * paginate like a real desktop Office viewer.
  */
 function paginateDocxSections(wrapper: HTMLElement): number {
   const sections = Array.from(wrapper.querySelectorAll<HTMLElement>(':scope > section'));
@@ -146,6 +165,13 @@ function paginateDocxSections(wrapper: HTMLElement): number {
   for (const origSection of sections) {
     const cs = getComputedStyle(origSection);
     const targetHeight = Math.max(700, parseFloat(cs.minHeight) || 1122.5);
+
+    if (origSection.scrollHeight <= targetHeight + 4) {
+      origSection.style.minHeight = `${targetHeight}px`;
+      finalSections.push(origSection);
+      continue;
+    }
+
     const padTop = parseFloat(cs.paddingTop) || 96;
     const padBottom = parseFloat(cs.paddingBottom) || 96;
     const headerEl = origSection.querySelector<HTMLElement>(':scope > header');
@@ -172,7 +198,13 @@ function paginateDocxSections(wrapper: HTMLElement): number {
     origSection.replaceWith(current.section);
     finalSections.push(current.section);
 
-    let queue: HTMLElement[] = allBlocks;
+    const startNewPage = () => {
+      current = clonePageShell(origSection, targetHeight);
+      finalSections[finalSections.length - 1].after(current.section);
+      finalSections.push(current.section);
+    };
+
+    const queue: HTMLElement[] = allBlocks;
     while (queue.length > 0) {
       const block = queue.shift()!;
       current.article.appendChild(block);
@@ -182,19 +214,17 @@ function paginateDocxSections(wrapper: HTMLElement): number {
           const splitRest = splitTableForOverflow(block as HTMLTableElement, current.article, maxArticleHeight);
           if (splitRest) {
             queue.unshift(splitRest);
-            current = clonePageShell(origSection, targetHeight);
-            finalSections[finalSections.length - 1].after(current.section);
-            finalSections.push(current.section);
+            startNewPage();
             continue;
           }
         }
 
         if (current.article.children.length > 1) {
+          // Block does not fit next to earlier content: re-queue it on a fresh page so oversized
+          // tables are split there instead of being appended unchecked.
           current.article.removeChild(block);
-          current = clonePageShell(origSection, targetHeight);
-          finalSections[finalSections.length - 1].after(current.section);
-          finalSections.push(current.section);
-          current.article.appendChild(block);
+          startNewPage();
+          queue.unshift(block);
         }
       }
     }
@@ -272,7 +302,10 @@ export async function mountDocxOfficeViewer(opts: DocxMountOptions): Promise<Doc
     scrollEl.innerHTML = `<div id="docx-paper-host" class="docx-paper-host"></div>`;
     const host = scrollEl.querySelector<HTMLElement>('#docx-paper-host')!;
 
-    await renderAsync(cachedBytes.buffer.slice(cachedBytes.byteOffset, cachedBytes.byteOffset + cachedBytes.byteLength), host, undefined, {
+    const fidelity = await preprocessDocxForWordFidelity(cachedBytes, 'docx');
+    if (destroyed) return;
+
+    await renderAsync(fidelity.buffer, host, undefined, {
       className: 'docx',
       inWrapper: true,
       ignoreWidth: false,
@@ -285,7 +318,11 @@ export async function mountDocxOfficeViewer(opts: DocxMountOptions): Promise<Doc
       renderEndnotes: true,
       useBase64URL: false,
       experimental: true,
+      ignoreLastRenderedPageBreak: false,
     });
+    applyWordFidelityStyles(host, fidelity.injectedCss);
+    await waitForWordFidelityFonts(fidelity.injectedCss);
+    if (destroyed) return;
 
     const imgs = Array.from(host.querySelectorAll('img'));
     for (const img of imgs) {
