@@ -1,0 +1,411 @@
+import crypto from 'node:crypto';
+import { readFileSync, rmSync } from 'node:fs';
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import path from 'node:path';
+
+const MAX_API_BODY_BYTES = 8 * 1024 * 1024;
+const BRIDGE_VERSION = '1.2.0';
+
+export interface BridgeToolResult {
+  isError?: boolean;
+  content?: Array<{ type: string; text?: string }>;
+  structuredContent?: Record<string, unknown>;
+}
+
+export interface LoopbackBridgeOptions {
+  dataDir: string;
+  appHtmlPath: string;
+  previewOrigin?: string | null;
+  callTool: (name: string, args: Record<string, unknown>) => Promise<BridgeToolResult>;
+}
+
+export interface LoopbackRuntimeInfo {
+  pid: number;
+  port: number;
+  origin: string;
+  token: string;
+  dataDir: string;
+  startedAt: number;
+}
+
+function constantTimeTokenEquals(candidate: string | null | undefined, expected: string): boolean {
+  if (typeof candidate !== 'string' || !candidate) return false;
+  const a = Buffer.from(candidate, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
+  if (res.headersSent || res.writableEnded) return;
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+    'Content-Length': Buffer.byteLength(body, 'utf-8'),
+  });
+  res.end(body);
+}
+
+function sendText(res: http.ServerResponse, status: number, text: string): void {
+  if (res.headersSent || res.writableEnded) return;
+  res.writeHead(status, {
+    'Content-Type': 'text/plain; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+    'Content-Length': Buffer.byteLength(text, 'utf-8'),
+  });
+  res.end(text);
+}
+
+export class LoopbackViewerBridge {
+  private readonly dataDir: string;
+  private readonly runtimePath: string;
+  private readonly appHtmlPath: string;
+  private readonly previewOrigin: string | null;
+  private readonly callTool: LoopbackBridgeOptions['callTool'];
+  private readonly token: string;
+
+  private server: http.Server | null = null;
+  private port = 0;
+  private origin: string | null = null;
+  private runtimeWritten = false;
+  private readonly onProcessExit = () => {
+    this.removeOwnRuntimeFileSync();
+  };
+
+  constructor(opts: LoopbackBridgeOptions) {
+    this.dataDir = path.resolve(opts.dataDir);
+    this.runtimePath = path.join(this.dataDir, 'runtime.json');
+    this.appHtmlPath = opts.appHtmlPath;
+    this.previewOrigin = opts.previewOrigin ?? null;
+    this.callTool = opts.callTool;
+    this.token = crypto.randomBytes(24).toString('hex');
+  }
+
+  getRuntimeInfo(): LoopbackRuntimeInfo | null {
+    if (!this.origin || !this.port) return null;
+    return {
+      pid: process.pid,
+      port: this.port,
+      origin: this.origin,
+      token: this.token,
+      dataDir: this.dataDir,
+      startedAt: Date.now(),
+    };
+  }
+
+  keepAlive(): void {
+    this.server?.ref();
+  }
+
+  async start(): Promise<LoopbackRuntimeInfo | null> {
+    if (this.origin && this.port) {
+      return this.getRuntimeInfo();
+    }
+
+    const server = http.createServer((req, res) => {
+      void this.handleRequest(req, res).catch((err) => {
+        const msg = err instanceof Error ? err.message : 'Internal server error';
+        sendJson(res, 500, { ok: false, isError: true, errorText: msg });
+      });
+    });
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const onError = (err: Error) => {
+          server.off('listening', onListening);
+          reject(err);
+        };
+        const onListening = () => {
+          server.off('error', onError);
+          resolve();
+        };
+        server.once('error', onError);
+        server.once('listening', onListening);
+        server.listen(0, '127.0.0.1');
+      });
+
+      const addr = server.address();
+      if (!addr || typeof addr === 'string') {
+        server.close();
+        return null;
+      }
+
+      server.unref();
+      this.server = server;
+      this.port = addr.port;
+      this.origin = `http://127.0.0.1:${addr.port}`;
+
+      const info: LoopbackRuntimeInfo = {
+        pid: process.pid,
+        port: this.port,
+        origin: this.origin,
+        token: this.token,
+        dataDir: this.dataDir,
+        startedAt: Date.now(),
+      };
+      await this.writeRuntimeFile(info);
+      this.runtimeWritten = true;
+      process.once('exit', this.onProcessExit);
+      return info;
+    } catch {
+      try {
+        server.close();
+      } catch {
+        // Ignore close failure after failed listen
+      }
+      return null;
+    }
+  }
+
+  async close(): Promise<void> {
+    const srv = this.server;
+    const shouldCleanRuntime = this.runtimeWritten;
+    this.server = null;
+    this.port = 0;
+    this.origin = null;
+    this.runtimeWritten = false;
+
+    if (srv) {
+      await new Promise<void>((resolve) => {
+        srv.close(() => resolve());
+        srv.closeAllConnections?.();
+      });
+    }
+
+    if (shouldCleanRuntime) {
+      process.off('exit', this.onProcessExit);
+      await this.removeOwnRuntimeFile();
+    }
+  }
+
+  private async writeRuntimeFile(info: LoopbackRuntimeInfo): Promise<void> {
+    await fs.mkdir(this.dataDir, { recursive: true });
+    const tmpPath = `${this.runtimePath}.${process.pid}.${Date.now()}.tmp`;
+    await fs.writeFile(tmpPath, JSON.stringify(info, null, 2), { encoding: 'utf-8', mode: 0o600 });
+    await fs.rename(tmpPath, this.runtimePath);
+  }
+
+  private async removeOwnRuntimeFile(): Promise<void> {
+    try {
+      const raw = await fs.readFile(this.runtimePath, 'utf-8');
+      const parsed = JSON.parse(raw) as { pid?: unknown };
+      if (parsed && parsed.pid === process.pid) {
+        await fs.rm(this.runtimePath, { force: true });
+      }
+    } catch {
+      // Runtime file may already be gone or owned by a newer instance
+    }
+  }
+
+  private removeOwnRuntimeFileSync(): void {
+    try {
+      const raw = readFileSync(this.runtimePath, 'utf-8');
+      const parsed = JSON.parse(raw) as { pid?: unknown };
+      if (parsed && parsed.pid === process.pid) {
+        rmSync(this.runtimePath, { force: true });
+      }
+    } catch {
+      // Runtime file may already be gone or owned by a newer instance
+    }
+  }
+
+  private isAllowedHostHeader(rawHost: string | undefined): boolean {
+    if (!rawHost || !this.port) return false;
+    const host = rawHost.trim().toLowerCase();
+    return host === `127.0.0.1:${this.port}` || host === `localhost:${this.port}`;
+  }
+
+  private isAllowedOrigin(req: http.IncomingMessage): boolean {
+    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    if (originHeader && originHeader !== this.origin) {
+      return false;
+    }
+    const fetchSite = typeof req.headers['sec-fetch-site'] === 'string' ? req.headers['sec-fetch-site'].trim().toLowerCase() : '';
+    if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+      return false;
+    }
+    return true;
+  }
+
+  private buildViewerCsp(): string {
+    const frameSources = ["'self'", ...(this.previewOrigin ? [this.previewOrigin] : []), 'data:', 'blob:'].join(' ');
+    return [
+      "default-src 'self' data: blob:",
+      "script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:",
+      "style-src 'self' 'unsafe-inline' data: blob:",
+      "img-src 'self' data: blob:",
+      "font-src 'self' data: blob:",
+      "media-src 'self' data: blob:",
+      "connect-src 'self' data: blob:",
+      `frame-src ${frameSources}`,
+      "object-src 'none'",
+      "base-uri 'none'",
+      'frame-ancestors *',
+    ].join('; ');
+  }
+
+  private async readJsonBody(req: http.IncomingMessage): Promise<
+    | { ok: true; value: Record<string, unknown> }
+    | { ok: false; status: number; message: string }
+  > {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let tooLarge = false;
+
+    for await (const chunk of req) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.byteLength;
+      if (total > MAX_API_BODY_BYTES) {
+        tooLarge = true;
+        break;
+      }
+      chunks.push(buf);
+    }
+
+    if (tooLarge) {
+      req.resume();
+      return { ok: false, status: 413, message: 'Request body exceeds 8 MiB limit' };
+    }
+
+    const rawText = Buffer.concat(chunks).toString('utf-8');
+    if (!rawText.trim()) {
+      return { ok: false, status: 400, message: 'Empty JSON body' };
+    }
+    try {
+      const parsed = JSON.parse(rawText) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { ok: false, status: 400, message: 'JSON body must be an object' };
+      }
+      return { ok: true, value: parsed as Record<string, unknown> };
+    } catch {
+      return { ok: false, status: 400, message: 'Malformed JSON body' };
+    }
+  }
+
+  private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    if (!this.isAllowedHostHeader(req.headers.host)) {
+      sendText(res, 403, 'Forbidden host');
+      return;
+    }
+
+    const baseOrigin = this.origin || 'http://127.0.0.1';
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(req.url || '/', baseOrigin);
+    } catch {
+      sendText(res, 400, 'Bad Request');
+      return;
+    }
+
+    const method = (req.method || 'GET').toUpperCase();
+    const pathname = parsedUrl.pathname;
+    const headerToken = typeof req.headers['x-doc-viewer-token'] === 'string' ? req.headers['x-doc-viewer-token'] : null;
+
+    if (pathname === '/favicon.ico' && (method === 'GET' || method === 'HEAD')) {
+      res.writeHead(204, { 'Cache-Control': 'no-store' });
+      res.end();
+      return;
+    }
+
+    if (pathname === '/health') {
+      if (method !== 'GET') {
+        res.setHeader('Allow', 'GET');
+        sendText(res, 405, 'Method Not Allowed');
+        return;
+      }
+      const queryToken = parsedUrl.searchParams.get('token') ?? parsedUrl.searchParams.get('dv_token');
+      if (!constantTimeTokenEquals(queryToken || headerToken, this.token)) {
+        sendText(res, 403, 'Forbidden');
+        return;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        pid: process.pid,
+        origin: this.origin,
+        version: BRIDGE_VERSION,
+      });
+      return;
+    }
+
+    if (pathname === '/viewer' || pathname === '/') {
+      if (method !== 'GET') {
+        res.setHeader('Allow', 'GET');
+        sendText(res, 405, 'Method Not Allowed');
+        return;
+      }
+      const queryToken = parsedUrl.searchParams.get('dv_token') ?? parsedUrl.searchParams.get('token');
+      if (!constantTimeTokenEquals(queryToken, this.token)) {
+        sendText(res, 403, 'Forbidden');
+        return;
+      }
+      const html = await fs.readFile(this.appHtmlPath, 'utf-8');
+      const bodyBuf = Buffer.from(html, 'utf-8');
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+        'Content-Security-Policy': this.buildViewerCsp(),
+        'Content-Length': bodyBuf.byteLength,
+      });
+      res.end(bodyBuf);
+      return;
+    }
+
+    if (pathname === '/api/tool') {
+      if (method !== 'POST') {
+        res.setHeader('Allow', 'POST');
+        sendText(res, 405, 'Method Not Allowed');
+        return;
+      }
+      if (!this.isAllowedOrigin(req)) {
+        sendText(res, 403, 'Forbidden origin');
+        return;
+      }
+      if (!constantTimeTokenEquals(headerToken, this.token)) {
+        sendText(res, 403, 'Forbidden');
+        return;
+      }
+
+      const parsed = await this.readJsonBody(req);
+      if (!parsed.ok) {
+        sendJson(res, parsed.status, { ok: false, isError: true, errorText: parsed.message });
+        return;
+      }
+
+      const name = parsed.value.name;
+      if (typeof name !== 'string' || !name.trim()) {
+        sendJson(res, 400, { ok: false, isError: true, errorText: 'Missing tool name' });
+        return;
+      }
+
+      const rawArgs = parsed.value.args;
+      const args =
+        rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
+          ? (rawArgs as Record<string, unknown>)
+          : {};
+
+      const result = await this.callTool(name.trim(), args);
+      const errorText = result.content
+        ?.filter((c): c is { type: string; text: string } => c.type === 'text' && typeof c.text === 'string')
+        .map((c) => c.text)
+        .join('\n');
+
+      sendJson(res, 200, {
+        ok: !result.isError,
+        structuredContent: result.structuredContent,
+        isError: Boolean(result.isError),
+        ...(result.isError && errorText ? { errorText } : {}),
+      });
+      return;
+    }
+
+    sendText(res, 404, 'Not Found');
+  }
+}

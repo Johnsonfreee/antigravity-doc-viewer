@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import os from 'node:os';
@@ -637,9 +638,148 @@ async function main() {
     });
     assert.equal(badStage.isError, true);
 
-    console.log('[e2e] All 13 Office, Legacy, Open-With & Drag-Drop end-to-end test groups passed!');
-  } finally {
+    // 14. Loopback Viewer Bridge (MCP mode + --bridge-only daemon mode)
+    const runtimePath = path.join(dataDir, 'runtime.json');
+    assert.ok(existsSync(runtimePath), 'MCP server should write runtime.json');
+    const rt = JSON.parse(await fs.readFile(runtimePath, 'utf-8'));
+    assert.ok(typeof rt.origin === 'string' && rt.origin.startsWith('http://127.0.0.1:'));
+    assert.ok(typeof rt.token === 'string' && rt.token.length >= 32);
+
+    const healthNoTok = await fetch(`${rt.origin}/health`);
+    assert.equal(healthNoTok.status, 403);
+    await healthNoTok.body?.cancel();
+
+    const healthBadTok = await fetch(`${rt.origin}/health?token=wrong-token`);
+    assert.equal(healthBadTok.status, 403);
+    await healthBadTok.body?.cancel();
+
+    const healthOk = await fetch(`${rt.origin}/health?token=${encodeURIComponent(rt.token)}`);
+    assert.equal(healthOk.status, 200);
+    const healthJson = await healthOk.json();
+    assert.equal(healthJson.ok, true);
+    assert.equal(healthJson.pid, rt.pid);
+
+    const viewerNoTok = await fetch(`${rt.origin}/viewer`);
+    assert.equal(viewerNoTok.status, 403);
+    await viewerNoTok.body?.cancel();
+
+    const viewerOk = await fetch(`${rt.origin}/viewer?dv_token=${encodeURIComponent(rt.token)}`);
+    assert.equal(viewerOk.status, 200);
+    const viewerCsp = viewerOk.headers.get('content-security-policy') || '';
+    assert.ok(viewerCsp.includes("object-src 'none'"));
+    assert.ok(viewerCsp.includes("base-uri 'none'"));
+    const viewerHtml = await viewerOk.text();
+    assert.ok(viewerHtml.includes('<!DOCTYPE html>'));
+
+    const crossOriginResp = await fetch(`${rt.origin}/api/tool`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://evil.example',
+        'x-doc-viewer-token': rt.token,
+      },
+      body: JSON.stringify({ name: 'app_list_dir', args: { dir: fixtureDir } }),
+    });
+    assert.equal(crossOriginResp.status, 403);
+    await crossOriginResp.body?.cancel();
+
+    const callBridgeTool = async (name, args = {}) => {
+      const r = await fetch(`${rt.origin}/api/tool`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-doc-viewer-token': rt.token,
+        },
+        body: JSON.stringify({ name, args }),
+      });
+      assert.equal(r.status, 200);
+      return r.json();
+    };
+
+    const bridgeOpen = await callBridgeTool('open_document_viewer', { path: docxPath });
+    assert.equal(bridgeOpen.ok, true);
+    assert.equal(bridgeOpen.structuredContent.file.path, path.normalize(docxPath));
+
+    const bridgeMeta = await callBridgeTool('app_open_file_meta', { path: docxPath, recordRecent: false });
+    assert.equal(bridgeMeta.ok, true);
+    assert.equal(bridgeMeta.structuredContent.file.kind, 'docx');
+
+    const bridgeInspect = await callBridgeTool('app_inspect_docx', { path: docxPath });
+    assert.equal(bridgeInspect.ok, true);
+    assert.ok(bridgeInspect.structuredContent.paragraphCount >= 2);
+
+    const bridgeList = await callBridgeTool('app_list_dir', { dir: path.join(fixtureDir, 'docs') });
+    assert.equal(bridgeList.ok, true);
+    assert.ok(bridgeList.structuredContent.entries.length >= 6);
+
+    const bridgeBlockedTool = await callBridgeTool('office_edit_docx', { path: docxPath });
+    assert.equal(bridgeBlockedTool.isError, true);
+
     await client.close();
+    for (let i = 0; i < 20 && existsSync(runtimePath); i++) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.equal(existsSync(runtimePath), false, 'MCP transport close should remove runtime.json');
+
+    const tmpDir2 = path.join(tmpRoot, 'bridge-only-data');
+    const bridgeChild = spawn(process.execPath, [bundledServerPath, '--bridge-only', `--data-dir=${tmpDir2}`], {
+      cwd: fixtureDir,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    try {
+      const readyLine = await new Promise((resolve, reject) => {
+        let buf = '';
+        const timer = setTimeout(() => reject(new Error('Timed out waiting for --bridge-only ready')), 8000);
+        bridgeChild.stdout.setEncoding('utf-8');
+        bridgeChild.stdout.on('data', (chunk) => {
+          buf += chunk;
+          const nl = buf.indexOf('\n');
+          if (nl !== -1) {
+            clearTimeout(timer);
+            resolve(buf.slice(0, nl).trim());
+          }
+        });
+        bridgeChild.once('exit', (code) => {
+          clearTimeout(timer);
+          reject(new Error(`--bridge-only exited early (${code}): ${buf}`));
+        });
+      });
+      const readyObj = JSON.parse(readyLine);
+      assert.equal(readyObj.ready, true);
+
+      const rt2Path = path.join(tmpDir2, 'runtime.json');
+      const rt2 = JSON.parse(await fs.readFile(rt2Path, 'utf-8'));
+      const h2 = await fetch(`${rt2.origin}/health?token=${encodeURIComponent(rt2.token)}`);
+      assert.equal(h2.status, 200);
+      await h2.body?.cancel();
+
+      const t2 = await fetch(`${rt2.origin}/api/tool`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-doc-viewer-token': rt2.token,
+        },
+        body: JSON.stringify({ name: 'open_document_viewer', args: { path: docxPath } }),
+      });
+      const t2Json = await t2.json();
+      assert.equal(t2Json.ok, true);
+      assert.equal(t2Json.structuredContent.file.path, path.normalize(docxPath));
+
+      const exitPromise = new Promise((resolve) => bridgeChild.once('exit', resolve));
+      bridgeChild.kill('SIGTERM');
+      await exitPromise;
+      if (process.platform !== 'win32') {
+        assert.equal(existsSync(rt2Path), false, '--bridge-only should remove runtime.json on SIGTERM');
+      }
+    } finally {
+      if (bridgeChild.exitCode === null) {
+        bridgeChild.kill('SIGKILL');
+      }
+    }
+
+    console.log('[e2e] All 14 Office, Legacy, Open-With, Drag-Drop & Loopback Bridge end-to-end test groups passed!');
+  } finally {
+    await client.close().catch(() => {});
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 }

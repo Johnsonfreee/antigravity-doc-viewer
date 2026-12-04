@@ -11,17 +11,112 @@ export interface ToolResultHandlers {
   onToolInput?: (args: Record<string, unknown>) => void;
   onToolResult?: (structured: Record<string, unknown> | undefined, isError?: boolean, errorText?: string) => void;
   onToolCancelled?: (reason?: string) => void;
+  onBridgeOpenFile?: (opts: { path: string; page?: number; sheet?: string }) => void;
+}
+
+interface LoopbackBridgeConfig {
+  origin: string;
+  token: string;
+  initialPath?: string;
+  initialPage?: number;
+  initialSheet?: string;
+  initialTheme?: 'light' | 'dark';
+}
+
+function detectLoopbackBridge(): LoopbackBridgeConfig | null {
+  if (typeof window === 'undefined' || !window.location) return null;
+  const { protocol, hostname, origin, search } = window.location;
+  if (protocol !== 'http:' || (hostname !== '127.0.0.1' && hostname !== 'localhost')) {
+    return null;
+  }
+  const params = new URLSearchParams(search);
+  const token = (params.get('dv_token') ?? '').trim();
+  if (!token) return null;
+
+  const initialPath = (params.get('dv_path') ?? '').trim() || undefined;
+  const parsedPage = Number(params.get('dv_page') ?? '');
+  const initialPage = Number.isFinite(parsedPage) && parsedPage >= 1 ? Math.floor(parsedPage) : undefined;
+  const initialSheet = (params.get('dv_sheet') ?? '').trim() || undefined;
+  const rawTheme = params.get('dv_theme');
+  const initialTheme = rawTheme === 'light' || rawTheme === 'dark' ? rawTheme : undefined;
+
+  return { origin, token, initialPath, initialPage, initialSheet, initialTheme };
 }
 
 const MAX_CONCURRENT_CALLS = 3;
 
 export class ViewerMcpClient {
   private readonly app = new App({ name: 'DocViewer', version: '1.0.0' }, {}, { autoResize: false });
+  private readonly bridge = detectLoopbackBridge();
   private inFlight = 0;
   private readonly waitQueue: Array<() => void> = [];
   private connected = false;
+  private bridgeMessageListenerBound = false;
+
+  isBridgeMode(): boolean {
+    return Boolean(this.bridge);
+  }
 
   async connect(handlers: ToolResultHandlers): Promise<void> {
+    if (this.bridge) {
+      this.connected = true;
+      const prefersDark =
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-color-scheme: dark)').matches;
+      applyDocumentTheme(this.bridge.initialTheme ?? (prefersDark ? 'dark' : 'light'));
+
+      if (!this.bridgeMessageListenerBound && typeof window !== 'undefined') {
+        this.bridgeMessageListenerBound = true;
+        window.addEventListener('message', (ev) => {
+          if (!ev || !ev.data || typeof ev.data !== 'object') return;
+          if (window.parent !== window && ev.source !== window.parent && ev.source !== window) return;
+          const msg = ev.data as Record<string, unknown>;
+          if (msg.type === 'ag-doc-viewer-theme') {
+            if (msg.theme === 'light' || msg.theme === 'dark') {
+              applyDocumentTheme(msg.theme);
+            }
+            return;
+          }
+          if (msg.type === 'ag-doc-viewer-open') {
+            if (msg.theme === 'light' || msg.theme === 'dark') {
+              applyDocumentTheme(msg.theme);
+            }
+            if (typeof msg.path === 'string' && msg.path.trim()) {
+              const rawPage = typeof msg.page === 'number' && Number.isFinite(msg.page) && msg.page >= 1
+                ? Math.floor(msg.page)
+                : undefined;
+              const sheet = typeof msg.sheet === 'string' && msg.sheet.trim() ? msg.sheet.trim() : undefined;
+              handlers.onBridgeOpenFile?.({ path: msg.path.trim(), page: rawPage, sheet });
+            }
+          }
+        });
+      }
+
+      if (typeof window !== 'undefined' && window.parent && window.parent !== window) {
+        try {
+          window.parent.postMessage({ type: 'ag-doc-viewer-ready' }, '*');
+        } catch {
+          // Ignore postMessage restriction from parent frame
+        }
+      }
+
+      if (this.bridge.initialPath) {
+        handlers.onToolInput?.({ path: this.bridge.initialPath });
+      }
+      try {
+        const payload = await this.callTool<Record<string, unknown>>('open_document_viewer', {
+          ...(this.bridge.initialPath ? { path: this.bridge.initialPath } : {}),
+          ...(this.bridge.initialPage ? { page: this.bridge.initialPage } : {}),
+          ...(this.bridge.initialSheet ? { sheet: this.bridge.initialSheet } : {}),
+        });
+        handlers.onToolResult?.(payload, false);
+      } catch (err) {
+        handlers.onToolResult?.(undefined, true, err instanceof Error ? err.message : String(err));
+      }
+      return;
+    }
+
     this.app.ontoolinput = (params) => {
       handlers.onToolInput?.((params.arguments ?? {}) as Record<string, unknown>);
     };
@@ -64,14 +159,17 @@ export class ViewerMcpClient {
   }
 
   getCapabilities(): McpUiHostCapabilities | undefined {
+    if (this.bridge) return undefined;
     return this.app.getHostCapabilities();
   }
 
   canMessage(): boolean {
+    if (this.bridge) return false;
     return Boolean(this.connected && this.app.getHostCapabilities()?.message);
   }
 
   canUpdateContext(): boolean {
+    if (this.bridge) return false;
     return Boolean(this.connected && this.app.getHostCapabilities()?.updateModelContext);
   }
 
@@ -96,6 +194,27 @@ export class ViewerMcpClient {
   ): Promise<T> {
     await this.acquireSlot();
     try {
+      if (this.bridge) {
+        const resp = await fetch(`${this.bridge.origin}/api/tool`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-doc-viewer-token': this.bridge.token,
+          },
+          body: JSON.stringify({ name, args }),
+        });
+        let data: { ok?: boolean; structuredContent?: T; isError?: boolean; errorText?: string } = {};
+        try {
+          data = (await resp.json()) as typeof data;
+        } catch {
+          throw new Error(`HTTP ${resp.status} calling ${name}`);
+        }
+        if (!resp.ok || data.isError || data.ok === false) {
+          throw new Error(data.errorText || `Tool ${name} failed (HTTP ${resp.status})`);
+        }
+        return (data.structuredContent ?? {}) as T;
+      }
+
       const result = await this.app.callServerTool({ name, arguments: args });
       const textBlock = result.content?.find(
         (c): c is { type: 'text'; text: string } => c.type === 'text',
@@ -144,7 +263,7 @@ export class ViewerMcpClient {
   }
 
   async openInNativeFileView(filePath: string): Promise<boolean> {
-    if (!this.connected) return false;
+    if (!this.connected || this.bridge) return false;
     const normalized = filePath.replace(/\\/g, '/');
     const uri = normalized.startsWith('/')
       ? `file://${encodeURI(normalized)}`

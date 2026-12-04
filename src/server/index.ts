@@ -5,6 +5,7 @@ import os from 'node:os';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
+  type McpUiAppToolConfig,
   registerAppResource,
   registerAppTool,
   RESOURCE_MIME_TYPE,
@@ -41,9 +42,14 @@ import {
 import { renderLegacyDocument, renderLegacyPpt } from './legacyOffice.js';
 import { listOpenWithApps, openExternalFile } from './openWith.js';
 import { HtmlPreviewGateway } from './htmlPreviewGateway.js';
+import { type BridgeToolResult, LoopbackViewerBridge } from './loopbackBridge.js';
 import { StateStore } from './state.js';
 
 const APP_URI = 'ui://doc-viewer/app.html';
+
+function hasCliFlag(flag: string): boolean {
+  return process.argv.slice(2).includes(flag);
+}
 
 function parseDataDirArg(): string {
   for (const arg of process.argv.slice(2)) {
@@ -162,6 +168,7 @@ const pptxEditSchema = {
 };
 
 async function main() {
+  const bridgeOnly = hasCliFlag('--bridge-only');
   const distDir = getRuntimeDistDir();
   const dataDir = parseDataDirArg();
   const appHtmlPath = process.env.DOC_VIEWER_APP_HTML?.trim() || path.join(distDir, 'app.html');
@@ -179,6 +186,32 @@ async function main() {
     name: 'doc-viewer',
     version: '1.1.0',
   });
+
+  const bridgeToolHandlers = new Map<string, (rawArgs: Record<string, unknown>) => Promise<BridgeToolResult>>();
+  const registerBridgeAppTool = <InputArgs extends z.ZodRawShape>(
+    name: string,
+    config: McpUiAppToolConfig & { inputSchema: InputArgs },
+    cb: (args: z.infer<z.ZodObject<InputArgs>>) => Promise<BridgeToolResult>,
+  ) => {
+    const validator = z.object(config.inputSchema);
+    bridgeToolHandlers.set(name, async (rawArgs) => {
+      const parsed = validator.safeParse(rawArgs ?? {});
+      if (!parsed.success) {
+        return errorResult(
+          `Invalid arguments for ${name}: ${parsed.error.issues.map((i) => i.message).join('; ')}`,
+        );
+      }
+      return cb(parsed.data);
+    });
+    if (!bridgeOnly) {
+      registerAppTool(
+        server,
+        name,
+        config,
+        cb as unknown as Parameters<typeof registerAppTool<z.ZodRawShape, InputArgs>>[3],
+      );
+    }
+  };
 
   registerAppResource(
     server,
@@ -209,8 +242,7 @@ async function main() {
     },
   );
 
-  registerAppTool(
-    server,
+  registerBridgeAppTool(
     'open_document_viewer',
     {
       title: 'Doc & PDF Viewer',
@@ -572,8 +604,7 @@ async function main() {
 
   const appOnlyMeta = { ui: { visibility: ['app'] } };
 
-  registerAppTool(
-    server,
+  registerBridgeAppTool(
     'app_list_dir',
     {
       description: 'List directory contents for the viewer file tree.',
@@ -591,8 +622,7 @@ async function main() {
     },
   );
 
-  registerAppTool(
-    server,
+  registerBridgeAppTool(
     'app_search_files',
     {
       description: 'Search documents recursively inside a root directory.',
@@ -621,8 +651,7 @@ async function main() {
     },
   );
 
-  registerAppTool(
-    server,
+  registerBridgeAppTool(
     'app_open_file_meta',
     {
       description: 'Resolve file metadata, worktree status, and update recent file history.',
@@ -652,8 +681,7 @@ async function main() {
     },
   );
 
-  registerAppTool(
-    server,
+  registerBridgeAppTool(
     'app_read_file_chunk',
     {
       description: 'Read a binary file chunk as base64 (supports draft worktree override).',
@@ -675,8 +703,7 @@ async function main() {
     },
   );
 
-  registerAppTool(
-    server,
+  registerBridgeAppTool(
     'app_get_pdf_asset',
     {
       description: 'Read a bundled offline PDF.js cmap or standard font file as base64.',
@@ -696,8 +723,7 @@ async function main() {
     },
   );
 
-  registerAppTool(
-    server,
+  registerBridgeAppTool(
     'app_render_markdown',
     {
       description: 'Render Markdown with syntax highlighting, TOC, and inlined local images.',
@@ -713,8 +739,7 @@ async function main() {
     },
   );
 
-  registerAppTool(
-    server,
+  registerBridgeAppTool(
     'app_render_docx',
     {
       description: 'Fallback HTML rendering of a Word (.docx) document.',
@@ -730,8 +755,7 @@ async function main() {
     },
   );
 
-  registerAppTool(
-    server,
+  registerBridgeAppTool(
     'app_inspect_docx',
     {
       description: 'Inspect structured paragraphs and tables of a .docx file for interactive editing.',
@@ -748,8 +772,7 @@ async function main() {
     },
   );
 
-  registerAppTool(
-    server,
+  registerBridgeAppTool(
     'app_save_docx_edits',
     {
       description: 'Save UI edits to a .docx file (draft worktree or direct).',
@@ -783,8 +806,7 @@ async function main() {
     },
   );
 
-  registerAppTool(
-    server,
+  registerBridgeAppTool(
     'app_render_spreadsheet',
     {
       description: 'Parse and paginate Excel (.xlsx/.xls/.ods) or CSV/TSV files (respects draft worktree).',
@@ -812,8 +834,7 @@ async function main() {
     },
   );
 
-  registerAppTool(
-    server,
+  registerBridgeAppTool(
     'app_save_spreadsheet_edits',
     {
       description: 'Save UI cell/formula/sheet edits to a spreadsheet (draft worktree or direct).',
@@ -853,8 +874,7 @@ async function main() {
     },
   );
 
-  registerAppTool(
-    server,
+  registerBridgeAppTool(
     'app_render_pptx',
     {
       description: 'Parse a PowerPoint (.pptx) presentation into structured slides for UI rendering.',
@@ -872,8 +892,7 @@ async function main() {
     },
   );
 
-  registerAppTool(
-    server,
+  registerBridgeAppTool(
     'app_save_pptx_edits',
     {
       description: 'Save UI slide edits to a .pptx file (draft worktree or direct).',
@@ -902,8 +921,7 @@ async function main() {
     },
   );
 
-  registerAppTool(
-    server,
+  registerBridgeAppTool(
     'app_get_worktree_status',
     {
       description: 'Get draft worktree status & version history for a file or all active drafts.',
@@ -919,8 +937,7 @@ async function main() {
     },
   );
 
-  registerAppTool(
-    server,
+  registerBridgeAppTool(
     'app_worktree_action',
     {
       description: 'Run diff, approve, discard, history, or restore_version from the UI.',
@@ -949,8 +966,7 @@ async function main() {
     },
   );
 
-  registerAppTool(
-    server,
+  registerBridgeAppTool(
     'app_create_office_file',
     {
       description: 'Create a new blank Word (.docx), Excel (.xlsx), or PowerPoint (.pptx) file.',
@@ -988,8 +1004,7 @@ async function main() {
     },
   );
 
-  registerAppTool(
-    server,
+  registerBridgeAppTool(
     'app_render_html',
     {
       description: 'Prepare sanitized offline preview HTML and highlighted source for local HTML files.',
@@ -1012,8 +1027,7 @@ async function main() {
     },
   );
 
-  registerAppTool(
-    server,
+  registerBridgeAppTool(
     'app_read_text',
     {
       description: 'Read and syntax-highlight a range of lines from a text/code file.',
@@ -1033,8 +1047,7 @@ async function main() {
     },
   );
 
-  registerAppTool(
-    server,
+  registerBridgeAppTool(
     'app_get_state',
     {
       description: 'Load persisted recent files, bookmarks, and per-file viewer preferences.',
@@ -1050,8 +1063,7 @@ async function main() {
     },
   );
 
-  registerAppTool(
-    server,
+  registerBridgeAppTool(
     'app_save_state',
     {
       description: 'Persist recent files, bookmarks, root directory, or per-file preferences.',
@@ -1092,8 +1104,7 @@ async function main() {
     },
   );
 
-  registerAppTool(
-    server,
+  registerBridgeAppTool(
     'app_list_open_with',
     {
       description: 'Discover system default and registered external Open-With apps for a file path.',
@@ -1109,8 +1120,7 @@ async function main() {
     },
   );
 
-  registerAppTool(
-    server,
+  registerBridgeAppTool(
     'app_open_external',
     {
       description: 'Launch a document with the system default app, a specific Open-With app, Choose Another App dialog, or reveal in file manager.',
@@ -1130,8 +1140,7 @@ async function main() {
     },
   );
 
-  registerAppTool(
-    server,
+  registerBridgeAppTool(
     'app_render_legacy_doc',
     {
       description: 'Render legacy Word (.doc, .wps, .dot, .rtf, .odt, HTML/MHTML .doc) into paginated A4 HTML pages.',
@@ -1147,8 +1156,7 @@ async function main() {
     },
   );
 
-  registerAppTool(
-    server,
+  registerBridgeAppTool(
     'app_render_legacy_ppt',
     {
       description: 'Render legacy PowerPoint (.ppt, .dps) binary presentations into slide models.',
@@ -1168,8 +1176,7 @@ async function main() {
   const MAX_DROPPED_FILE_BYTES = 50 * 1024 * 1024;
   const DROP_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
-  registerAppTool(
-    server,
+  registerBridgeAppTool(
     'app_resolve_dropped_target',
     {
       description: 'Resolve dragged or pasted file paths, file:// URIs, or bare filenames to local files or directories.',
@@ -1363,8 +1370,7 @@ async function main() {
     },
   );
 
-  registerAppTool(
-    server,
+  registerBridgeAppTool(
     'app_stage_dropped_file',
     {
       description: 'Stage a browser-dropped local file in chunks under temporary dataDir cache for offline parsing.',
@@ -1439,15 +1445,53 @@ async function main() {
     },
   );
 
+  const loopbackBridge = new LoopbackViewerBridge({
+    dataDir,
+    appHtmlPath,
+    previewOrigin,
+    callTool: async (name, args) => {
+      const handler = bridgeToolHandlers.get(name);
+      if (!handler) {
+        return errorResult(`Tool not exposed over loopback bridge: ${name}`);
+      }
+      try {
+        return await handler(args);
+      } catch (err) {
+        return errorResult(err instanceof Error ? err.message : String(err));
+      }
+    },
+  });
+
+  const bridgeInfo = await loopbackBridge.start();
+  if (bridgeOnly) {
+    if (!bridgeInfo) {
+      await previewGateway.close();
+      throw new Error('Failed to start Doc Viewer loopback bridge.');
+    }
+    loopbackBridge.keepAlive();
+    const shutdownBridgeOnly = () => {
+      void Promise.allSettled([loopbackBridge.close(), previewGateway.close()]).finally(() => {
+        process.exit(0);
+      });
+    };
+    process.once('SIGINT', shutdownBridgeOnly);
+    process.once('SIGTERM', shutdownBridgeOnly);
+    process.stdout.write(`${JSON.stringify({ ready: true, pid: bridgeInfo.pid, origin: bridgeInfo.origin })}\n`);
+    return;
+  }
+
   const transport = new StdioServerTransport();
-  transport.onclose = () => {
-    void previewGateway.close();
+  let shuttingDown = false;
+  const shutdownAll = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    void Promise.allSettled([loopbackBridge.close(), previewGateway.close()]);
   };
-  const shutdownGateway = () => {
-    void previewGateway.close();
-  };
-  process.once('SIGINT', shutdownGateway);
-  process.once('SIGTERM', shutdownGateway);
+  transport.onclose = shutdownAll;
+  process.stdin.once('end', shutdownAll);
+  process.stdin.once('close', shutdownAll);
+  process.once('SIGINT', shutdownAll);
+  process.once('SIGTERM', shutdownAll);
   await server.connect(transport);
 }
 

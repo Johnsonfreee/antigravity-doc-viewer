@@ -397,7 +397,9 @@ function updateCapabilitiesUi() {
   $('#ai-cap-hint').textContent =
     canCtx || canMsg
       ? '选中文档文字或点击上方按钮，可直接把当前页面内容发送给对话中的 Agent。'
-      : '当前为全局独立视图（无对话上下文），请在侧边栏会话中打开以使用对话联动。';
+      : mcp.isBridgeMode()
+        ? '当前通过本地桥接模式独立打开（支持完整阅读与 Worktree 编辑）；如需将文档发给对话中的 Agent，请在会话右侧「+」打开 Doc Viewer。'
+        : '当前为全局独立视图（无对话上下文），请在侧边栏会话中打开以使用对话联动。';
 }
 
 function renderTabs() {
@@ -2050,6 +2052,9 @@ async function bootstrap() {
     },
     onToolCancelled(reason) {
       showToast(reason ? `已取消：${reason}` : '操作已取消');
+    },
+    async onBridgeOpenFile({ path: filePath, page, sheet }) {
+      await openDiskFile(filePath, { page, sheet });
     },
   });
 
