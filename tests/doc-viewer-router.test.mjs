@@ -11,6 +11,7 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 import { inspectAsarEntry, resolveAsarPrefix } from '../router-patch/locate-antigravity.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -84,7 +85,20 @@ function createMockAsarInstall(rootDir, label) {
   fs.writeFileSync(path.join(srcDir, 'dist', 'preload.js'), 'console.log("mock preload");\n', 'utf8');
   fs.writeFileSync(
     path.join(srcDir, 'dist', 'utils.js'),
-    'function bind(win) { const hubContents = getHubWebContents(win); return hubContents; }\n',
+    [
+      'async function loadHubWindowUrl(win) {',
+      '  const hubContents = getHubWebContents(win);',
+      '  return hubContents;',
+      '}',
+      'function createWindow(win) {',
+      '  const hubContents = getHubWebContents(win);',
+      '  if (!hubContents) {',
+      "    throw new Error('Failed to initialize Hub WebContents');",
+      '  }',
+      '  return hubContents;',
+      '}',
+      '',
+    ].join('\n'),
     'utf8',
   );
   fs.writeFileSync(path.join(srcDir, 'dist', 'menu.js'), 'function m() { return { label: "Docs" }; }\n', 'utf8');
@@ -622,7 +636,63 @@ async function runTests() {
     assert.equal(omniLayer.getAttribute('data-ag-dv-suppressed'), null);
 
     router.destroy();
-    console.log('✓ [3/5] 渲染层 24 种扩展名拦截、优先级、排除规则、侧栏接管与主题同步通过');
+
+    // 3g. Fallback drawer open + close when host Redux/BrowserCtx & onOpenViewer are unavailable
+    const drawerRouter = routerMod.createDocViewerRouter({
+      window: win,
+      document: doc,
+      bridge: mockBridge,
+      discoverHostBridge: () => ({ browserCtx: null, reduxStore: null }),
+    });
+    drawerRouter.mount();
+    const drawerLink = doc.createElement('a');
+    drawerLink.setAttribute('href', 'file:///D:/reports/drawer.docx');
+    doc.body.appendChild(drawerLink);
+    win.dispatchClick(drawerLink);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(drawerRouter.getState().lastOpenMode, 'drawer', 'Should fall back to built-in drawer when host pane bridge is absent');
+    assert.equal(drawerRouter.getState().hasDrawer, true);
+    const drawerEl = doc.querySelector('.ag-doc-viewer-drawer');
+    assert.ok(drawerEl, 'Fallback drawer element should mount');
+    const drawerFrame = drawerEl.querySelector('[data-testid="ag-doc-viewer-drawer-iframe"]');
+    assert.ok(drawerFrame && drawerFrame.src.includes('/viewer?') && drawerFrame.src.includes('drawer.docx'));
+    drawerEl.querySelector('[data-testid="ag-doc-viewer-drawer-close"]').click();
+    assert.equal(doc.querySelector('.ag-doc-viewer-drawer'), null, 'Close button should unmount fallback drawer');
+    assert.equal(drawerRouter.getState().hasDrawer, false);
+    drawerLink.remove();
+    drawerRouter.destroy();
+
+    // 3h. Regression: auto-mount on https://127.0.0.1 Hub origin while skipping self /viewer?dv_token=...
+    const routerSource = fs.readFileSync(path.join(ROUTER_PATCH_DIR, 'doc-viewer-router.raw.cjs'), 'utf8');
+    const hubDom = createMockDom();
+    hubDom.win.window = hubDom.win;
+    hubDom.win.top = hubDom.win;
+    hubDom.win.globalThis = hubDom.win;
+    hubDom.win.location = new URL('https://127.0.0.1:54321/c/11111111-2222-3333-4444-555555555555');
+    hubDom.win.URL = URL;
+    hubDom.win.URLSearchParams = URLSearchParams;
+    hubDom.win.setTimeout = setTimeout;
+    hubDom.win.clearTimeout = clearTimeout;
+    hubDom.win.console = console;
+    vm.runInNewContext(routerSource, hubDom.win);
+    assert.equal(hubDom.win.__agyDocViewerRouterInstalled, true, 'Router must auto-mount on https://127.0.0.1 Hub window');
+    assert.equal(hubDom.win.__agyDocViewerRouter.getState().mounted, true);
+    hubDom.win.__agyDocViewerRouter.destroy();
+
+    const selfViewerDom = createMockDom();
+    selfViewerDom.win.window = selfViewerDom.win;
+    selfViewerDom.win.top = selfViewerDom.win;
+    selfViewerDom.win.globalThis = selfViewerDom.win;
+    selfViewerDom.win.location = new URL('http://127.0.0.1:51401/viewer?dv_token=secret123');
+    selfViewerDom.win.URL = URL;
+    selfViewerDom.win.URLSearchParams = URLSearchParams;
+    selfViewerDom.win.setTimeout = setTimeout;
+    selfViewerDom.win.clearTimeout = clearTimeout;
+    selfViewerDom.win.console = console;
+    vm.runInNewContext(routerSource, selfViewerDom.win);
+    assert.notEqual(selfViewerDom.win.__agyDocViewerRouterInstalled, true, 'Router must skip mounting inside its own /viewer?dv_token= frame');
+
+    console.log('✓ [3/5] 渲染层 24 种扩展名拦截、Hub 127.0.0.1 自动挂载、兜底抽屉与侧栏接管通过');
 
     // [4/5] 独立 mock app.asar 两次幂等安装、--check-only、校验与精确卸载
     const applyDvPath = path.join(ROUTER_PATCH_DIR, 'apply-doc-viewer-router.mjs');
@@ -634,6 +704,14 @@ async function runTests() {
     assertNodeOk(applyDvPath, ['--dir', solo.appDir, '--quiet'], 'apply-doc-viewer-router #2');
     assertNodeOk(applyDvPath, ['--dir', solo.appDir, '--check-only'], 'apply-doc-viewer-router --check-only');
     assertNodeOk(verifyDvPath, ['--dir', solo.appDir], 'verify-doc-viewer-router');
+
+    const soloInspectDir = path.join(tmpRoot, 'solo-inspect');
+    execSync(`${ASAR_CMD} extract "${solo.asarPath}" "${soloInspectDir}"`, { stdio: 'pipe' });
+    const patchedUtils = fs.readFileSync(path.join(soloInspectDir, 'dist', 'utils.js'), 'utf8');
+    const createWindowAnchorIdx = patchedUtils.indexOf('Failed to initialize Hub WebContents');
+    const injectedRouterIdx = patchedUtils.indexOf('__runAgyDocViewerRouter');
+    assert.ok(createWindowAnchorIdx !== -1 && injectedRouterIdx > createWindowAnchorIdx, 'utils.js injection must target createWindow instead of loadHubWindowUrl');
+    fs.rmSync(soloInspectDir, { recursive: true, force: true });
 
     assert.equal(sha256File(solo.origPath), solo.stockSha, 'app.asar.orig must match stock mock asar');
 

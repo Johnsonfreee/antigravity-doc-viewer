@@ -93,7 +93,7 @@ function killAntigravityIfRunning() {
 }
 
 function readRawPayload(filename) {
-  const raw = fs.readFileSync(path.join(__dirname, filename), 'utf8');
+  const raw = fs.readFileSync(path.join(__dirname, filename), 'utf8').replace(/\r\n/g, '\n');
   return raw.endsWith('\n') ? raw : raw + '\n';
 }
 
@@ -256,15 +256,22 @@ try {
 /* [agy-doc-viewer-utils-end] */
 `;
 
-    const anchor = 'const hubContents = getHubWebContents(win);';
-    const anchorIdx = utilsContent.indexOf(anchor);
-    if (anchorIdx !== -1) {
-      utilsContent =
-        utilsContent.slice(0, anchorIdx + anchor.length) +
-        utilsInject +
-        utilsContent.slice(anchorIdx + anchor.length);
+    const createWindowAnchorRe = /const hubContents = getHubWebContents\(win\);\s*if \(!hubContents\) \{\s*throw new Error\(['"]Failed to initialize Hub WebContents['"]\);\s*\}/;
+    const createWindowMatch = createWindowAnchorRe.exec(utilsContent);
+    if (createWindowMatch) {
+      const insertAt = createWindowMatch.index + createWindowMatch[0].length;
+      utilsContent = utilsContent.slice(0, insertAt) + utilsInject + utilsContent.slice(insertAt);
     } else {
-      console.warn('[警告] 未找到 hubContents 锚点，降级跳过 utils.js 注入（依赖 preload 注入）');
+      const anchor = 'const hubContents = getHubWebContents(win);';
+      const anchorIdx = utilsContent.indexOf(anchor);
+      if (anchorIdx !== -1) {
+        utilsContent =
+          utilsContent.slice(0, anchorIdx + anchor.length) +
+          utilsInject +
+          utilsContent.slice(anchorIdx + anchor.length);
+      } else {
+        console.warn('[警告] 未找到 hubContents 锚点，降级跳过 utils.js 注入（依赖 preload 注入）');
+      }
     }
 
     fs.writeFileSync(utilsPath, utilsContent, 'utf8');

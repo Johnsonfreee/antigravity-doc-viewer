@@ -43,6 +43,10 @@
     '[data-testid="file-diff"]',
     '[role="menu"]',
     '[role="dialog"]',
+    '[role="tab"]',
+    '[role="tablist"]',
+    '[role="toolbar"]',
+    '[role="menubar"]',
     '.ag-omni-menu',
   ].join(', ');
 
@@ -106,6 +110,7 @@
     '.ag-doc-viewer-fname{margin-left:auto;max-width:52%;font-size:11px;color:var(--muted-foreground,#94a3b8);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;user-select:none}',
     '.ag-doc-viewer-aux-frame{width:100%;flex:1 1 0%;min-height:0;border:0;display:block;pointer-events:auto;background:var(--ag-cs-tonal-0,var(--background,#0b0b0e))}',
     '.ag-doc-viewer-aux-frame[hidden]{display:none!important;pointer-events:none!important}',
+    '.ag-doc-viewer-drawer{position:fixed;top:38px;right:0;bottom:0;width:min(52vw,760px);min-width:340px;max-width:100vw;display:flex;flex-direction:column;z-index:26;pointer-events:auto;border-left:1px solid var(--ag-cs-border-1,var(--border,rgba(148,163,184,.22)));background:var(--ag-cs-tonal-0,var(--background,#0b0b0e));box-shadow:-8px 0 28px rgba(0,0,0,.35)}',
     'html .ag-omni-aux-layer[data-ag-dv-suppressed="1"]{visibility:hidden!important;pointer-events:none!important}',
   ].join('');
 
@@ -258,6 +263,15 @@
         const parsedObj = p.parsedUri || p.resource;
         const objPath = parsedObj && typeof parsedObj === 'object' ? (parsedObj.fsPath || parsedObj.path || '') : '';
         if (typeof objPath === 'string' && (objPath.startsWith('file://') || /[\\/]/.test(objPath))) return objPath;
+        for (const nestedKey of ['file', 'node', 'item', 'entry', 'document']) {
+          const nested = p[nestedKey];
+          if (nested && typeof nested === 'object') {
+            const nestedRef = nested.uri || nested.fileUri || nested.fsPath || nested.path || nested.absoluteUri || '';
+            if (typeof nestedRef === 'string' && (nestedRef.startsWith('file://') || /[\\/]/.test(nestedRef))) {
+              return nestedRef;
+            }
+          }
+        }
         if (Array.isArray(p.artifactUris) && typeof p.artifactUris[0] === 'string') return p.artifactUris[0];
         if (isPathLike(p.title)) return p.title;
       }
@@ -359,6 +373,9 @@
     const overlayByHost = new WeakMap();
     const overlayByView = new WeakMap();
     const suppressedLayers = new Map();
+    let fallbackDrawer = null;
+    let lastClickHit = null;
+    let lastOpenMode = '';
 
     function getBridgeApi() {
       if (env.bridge && typeof env.bridge.getRuntime === 'function') return env.bridge;
@@ -404,7 +421,7 @@
         }
         const seen = new Set();
         let steps = 0;
-        while (queue.length && steps++ < 2000 && (!browserCtx || !reduxStore)) {
+        while (queue.length && steps++ < 15000 && (!browserCtx || !reduxStore)) {
           const n = queue.shift();
           if (!n || seen.has(n)) continue;
           seen.add(n);
@@ -580,12 +597,102 @@
       }
     }
 
+    function closeFallbackDrawer() {
+      if (!fallbackDrawer) return;
+      try { fallbackDrawer.layer?.remove?.(); } catch {}
+      fallbackDrawer = null;
+    }
+
+    function openInFallbackDrawer(rt, resolved, viewerUrl, title, theme) {
+      const portal = getAuxPortal();
+      if (!portal || !D || typeof D.createElement !== 'function') return false;
+      if (!fallbackDrawer || !fallbackDrawer.layer?.isConnected) {
+        const layer = markOwned(D.createElement('div'));
+        layer.className = 'ag-doc-viewer-drawer';
+        layer.setAttribute('data-testid', 'ag-doc-viewer-drawer');
+
+        const bar = markOwned(D.createElement('div'));
+        bar.className = 'ag-doc-viewer-aux-bar';
+        bar.setAttribute('data-testid', 'ag-doc-viewer-drawer-bar');
+
+        const titleEl = markOwned(D.createElement('span'));
+        titleEl.className = 'ag-doc-viewer-fname';
+        if (titleEl.style) {
+          titleEl.style.marginLeft = '0';
+          titleEl.style.marginRight = 'auto';
+          titleEl.style.maxWidth = '78%';
+        }
+
+        const closeBtn = markOwned(D.createElement('button'));
+        closeBtn.type = 'button';
+        closeBtn.className = 'ag-doc-viewer-btn';
+        closeBtn.textContent = '关闭';
+        closeBtn.setAttribute('data-testid', 'ag-doc-viewer-drawer-close');
+        closeBtn.addEventListener('click', closeFallbackDrawer);
+
+        const iframe = markOwned(D.createElement('iframe'));
+        iframe.className = 'ag-doc-viewer-aux-frame';
+        iframe.setAttribute('data-testid', 'ag-doc-viewer-drawer-iframe');
+        iframe.setAttribute('referrerpolicy', 'no-referrer');
+        iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-downloads allow-modals');
+
+        bar.appendChild(titleEl);
+        bar.appendChild(closeBtn);
+        layer.appendChild(bar);
+        layer.appendChild(iframe);
+        portal.appendChild(layer);
+
+        fallbackDrawer = {
+          layer,
+          bar,
+          titleEl,
+          closeBtn,
+          iframe,
+          filePath: resolved.filePath,
+          runtime: rt,
+          ready: false,
+          pendingOpen: null,
+        };
+      }
+
+      fallbackDrawer.runtime = rt;
+      fallbackDrawer.filePath = resolved.filePath;
+      fallbackDrawer.titleEl.textContent = title;
+      fallbackDrawer.titleEl.title = resolved.filePath;
+      fallbackDrawer.pendingOpen = {
+        filePath: resolved.filePath,
+        lineStart: resolved.lineStart,
+        theme,
+      };
+      if (!fallbackDrawer.iframe.src) {
+        fallbackDrawer.ready = false;
+        fallbackDrawer.iframe.src = viewerUrl;
+      } else if (fallbackDrawer.ready) {
+        postOpenToIframe(fallbackDrawer.iframe, rt.origin, fallbackDrawer.pendingOpen);
+      } else if (fallbackDrawer.iframe.src !== viewerUrl) {
+        fallbackDrawer.iframe.src = viewerUrl;
+      }
+      return true;
+    }
+
     async function openTargetInSidePane(rawRef, opts = {}) {
-      if (isRemoteWindow(W, D)) return false;
+      lastClickHit = { rawRef, lineStart: opts.lineStart ?? null, at: Date.now() };
+      if (isRemoteWindow(W, D)) {
+        lastOpenMode = 'failed';
+        return false;
+      }
       const rt = await getRuntime(false);
-      if (!rt) return false;
+      if (!rt) {
+        lastOpenMode = 'failed';
+        try { console.warn('[doc-viewer-router] Bridge runtime unavailable for:', rawRef); } catch {}
+        return false;
+      }
       const resolved = await resolveTargetFile(rawRef, opts.lineStart);
-      if (!resolved || !isSupportedDocViewerPath(resolved.filePath)) return false;
+      if (!resolved || !isSupportedDocViewerPath(resolved.filePath)) {
+        lastOpenMode = 'failed';
+        try { console.warn('[doc-viewer-router] Unsupported or unresolved target:', rawRef); } catch {}
+        return false;
+      }
 
       const theme = detectHostTheme(D, W);
       const viewerUrl = buildViewerUrl(rt, {
@@ -627,6 +734,7 @@
               browserCtx.openUrlInBrowserPane(viewerUrl, { preferredTabId: ROUTER_TAB_ID, targetTreeId: treeId });
             } catch {}
           }
+          lastOpenMode = 'redux';
           if (typeof env.onOpenViewer === 'function') {
             env.onOpenViewer({ url: viewerUrl, filePath: resolved.filePath, title, tabId: ROUTER_TAB_ID, rt });
           }
@@ -638,6 +746,7 @@
         try {
           const res = browserCtx.openUrlInBrowserPane(viewerUrl, { preferredTabId: ROUTER_TAB_ID, targetTreeId: treeId });
           if (res !== false) {
+            lastOpenMode = 'browserCtx';
             if (typeof env.onOpenViewer === 'function') {
               env.onOpenViewer({ url: viewerUrl, filePath: resolved.filePath, title, tabId: ROUTER_TAB_ID, rt });
             }
@@ -647,9 +756,18 @@
       }
 
       if (typeof env.onOpenViewer === 'function') {
+        lastOpenMode = 'callback';
         env.onOpenViewer({ url: viewerUrl, filePath: resolved.filePath, title, tabId: ROUTER_TAB_ID, rt });
         return true;
       }
+
+      if (openInFallbackDrawer(rt, resolved, viewerUrl, title, theme)) {
+        lastOpenMode = 'drawer';
+        return true;
+      }
+
+      lastOpenMode = 'failed';
+      try { console.warn('[doc-viewer-router] Failed to open Doc Viewer for:', resolved.filePath); } catch {}
       return false;
     }
 
@@ -672,6 +790,9 @@
       const rawTarget = ev?.target || null;
       const el = rawTarget && rawTarget.nodeType === 1 ? rawTarget : rawTarget?.parentElement;
       if (!el || findClosest(el, CLICK_EXCLUDED_SELECTOR)) return null;
+      if (findClosest(el, 'button[aria-label*="Close"], button[aria-label*="Remove"], button[aria-label*="Delete"], button[title*="Close"], button[title*="Remove"], button[aria-label*="关闭"], button[aria-label*="移除"], button[aria-label*="删除"], button[title*="关闭"], button[title*="移除"]')) {
+        return null;
+      }
 
       const autoSpan = findClosest(el, '.ag-omni-autolink[data-omni-path]');
       if (autoSpan) {
@@ -687,10 +808,10 @@
       if (anchor) {
         if (anchor.hasAttribute('download')) return null;
         const href = String(anchor.getAttribute('href') || '').trim();
-        if (/^(?:file|vscode-file|antigravity-ide):/i.test(href) && isSupportedDocViewerPath(href)) {
+        if (/^(?:https?|mailto|tel|javascript|data|blob):/i.test(href)) return null;
+        if (isSupportedDocViewerPath(href)) {
           return { rawRef: href, lineStart: parseFileUriToPath(href).lineStart };
         }
-        if (/^https?:/i.test(href)) return null;
       }
 
       const pill = findClosest(el, FILE_PILL_SELECTOR);
@@ -722,6 +843,16 @@
         const rawCode = firstAttr(thoughtCode, ['data-code-file', 'data-file-path']) || (thoughtCode.textContent || '').trim().replace(/^@/, '');
         if (rawCode && !/\s/.test(rawCode) && isSupportedDocViewerPath(rawCode)) {
           return { rawRef: rawCode, lineStart: parseFileUriToPath(rawCode).lineStart };
+        }
+      }
+
+      const fileRow = findClosest(el, '[data-uri], [data-file-uri], [data-file-path], [data-path], [role="listitem"], [role="row"], [data-testid*="file"]');
+      if (fileRow) {
+        const rowRef =
+          firstAttr(fileRow, ['data-uri', 'data-active-file-uri', 'data-file-uri', 'data-file-path', 'data-path']) ||
+          readFiberFileHint(fileRow, 20);
+        if (rowRef && isSupportedDocViewerPath(rowRef)) {
+          return { rawRef: rowRef, lineStart: parseFileUriToPath(rowRef).lineStart };
         }
       }
 
@@ -1171,6 +1302,20 @@
     function onWindowMessage(ev) {
       if (destroyed || !ev || !ev.data || typeof ev.data !== 'object') return;
       if (ev.data.type !== 'ag-doc-viewer-ready') return;
+      if (fallbackDrawer?.iframe && ev.source === fallbackDrawer.iframe.contentWindow) {
+        fallbackDrawer.ready = true;
+        const theme = detectHostTheme(D, W);
+        const origin = fallbackDrawer.runtime?.origin || runtimeCache?.origin;
+        if (origin) {
+          try {
+            fallbackDrawer.iframe.contentWindow.postMessage({ type: 'ag-doc-viewer-theme', theme }, origin);
+          } catch {}
+          if (fallbackDrawer.pendingOpen && fallbackDrawer.pendingOpen.filePath) {
+            postOpenToIframe(fallbackDrawer.iframe, origin, fallbackDrawer.pendingOpen);
+          }
+        }
+        return;
+      }
       for (const rec of mountedOverlays) {
         if (rec.iframe && ev.source === rec.iframe.contentWindow) {
           rec.ready = true;
@@ -1191,6 +1336,14 @@
 
     function broadcastThemeToOverlays() {
       const theme = detectHostTheme(D, W);
+      if (fallbackDrawer?.iframe?.contentWindow) {
+        const drawerOrigin = fallbackDrawer.runtime?.origin || runtimeCache?.origin;
+        if (drawerOrigin) {
+          try {
+            fallbackDrawer.iframe.contentWindow.postMessage({ type: 'ag-doc-viewer-theme', theme }, drawerOrigin);
+          } catch {}
+        }
+      }
       for (const rec of mountedOverlays) {
         const origin = rec.runtime?.origin || runtimeCache?.origin;
         if (rec.iframe?.contentWindow && origin) {
@@ -1254,6 +1407,7 @@
       if (auxResizeObserver) { try { auxResizeObserver.disconnect(); } catch {} auxResizeObserver = null; }
 
       for (const rec of Array.from(mountedOverlays)) unmountAuxOverlay(rec);
+      closeFallbackDrawer();
 
       W?.removeEventListener?.('click', onWinClickCapture, true);
       W?.removeEventListener?.('message', onWindowMessage);
@@ -1273,7 +1427,11 @@
         mounted,
         destroyed,
         overlayCount: mountedOverlays.size,
+        hasDrawer: Boolean(fallbackDrawer && fallbackDrawer.layer && fallbackDrawer.layer.isConnected),
         hasBridge: Boolean(getBridgeApi()),
+        lastClickHit,
+        lastOpenMode,
+        locationOrigin: String(W?.location?.origin || ''),
       }),
     };
   }
@@ -1292,8 +1450,9 @@
 
   try {
     if (window !== window.top) return;
-    const hostName = String(window.location?.hostname || '').toLowerCase();
-    if (hostName === '127.0.0.1' || hostName === 'localhost') return;
+    const pathname = String(window.location?.pathname || '');
+    const search = String(window.location?.search || '');
+    if (pathname === '/viewer' && search.includes('dv_token=')) return;
     if (window.__agyDocViewerRouterInstalled) return;
     window.__agyDocViewerRouterInstalled = true;
 
