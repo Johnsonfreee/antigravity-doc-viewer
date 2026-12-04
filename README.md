@@ -149,6 +149,24 @@ npm run pack:zip
 npm run install:plugin
 ```
 
+### 方式三（可选）：点击文档自动在 Doc Viewer 中打开 (`router-patch/`)
+
+插件仓库自带独立的 Antigravity 主程序文档点击拦截补丁（位于 [router-patch/](router-patch/) 目录），**完全独立于汉化补丁**（与 `antigravity-zh-patch` 任意安装顺序均可无损共存）：
+
+- **一键启用**：完全退出 Antigravity 后双击运行 `router-patch/一键启用文档自动打开.bat`，或执行：
+  ```bash
+  npm run router:apply
+  ```
+- **校验状态**：
+  ```bash
+  npm run router:verify
+  ```
+- **精确移除**（仅卸载 Doc Viewer 拦截补丁，不破坏汉化补丁）：完全退出 Antigravity 后双击运行 `router-patch/一键移除文档自动打开.bat`，或执行：
+  ```bash
+  npm run router:revert
+  ```
+- **交互控制**：按住 `Alt + 左键` 点击链接/文件可绕过拦截改用原生视图；侧栏顶部支持在 `Doc Viewer` 与 `原生视图` 间实时切换。
+
 ---
 
 <a id="architecture"></a>

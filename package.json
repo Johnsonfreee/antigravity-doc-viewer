@@ -11,7 +11,12 @@
     "typecheck": "tsc --noEmit",
     "install:plugin": "node scripts/install.mjs",
     "pack:zip": "node scripts/pack-zip.mjs",
-    "test": "node tests/mcp-e2e.mjs"
+    "test": "node tests/mcp-e2e.mjs && node tests/doc-viewer-router.test.mjs",
+    "test:e2e": "node tests/mcp-e2e.mjs",
+    "test:router": "node tests/doc-viewer-router.test.mjs",
+    "router:apply": "node router-patch/apply-doc-viewer-router.mjs",
+    "router:revert": "node router-patch/revert-doc-viewer-router.mjs",
+    "router:verify": "node router-patch/verify-doc-viewer-router.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^1.7.5",
