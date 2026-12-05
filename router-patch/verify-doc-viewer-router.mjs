@@ -49,7 +49,11 @@ try {
   const hasBridgeApi =
     preloadContent.includes('__agyDocViewerBridge') &&
     preloadContent.includes("'agy-doc-viewer:get-runtime'") &&
-    preloadContent.includes("'agy-doc-viewer:resolve-path'");
+    preloadContent.includes("'agy-doc-viewer:resolve-path'") &&
+    preloadContent.includes("'agy-doc-viewer:log-diag'") &&
+    preloadContent.includes("'agy-doc-viewer:open-in-viewer'") &&
+    preloadContent.includes("'agy-doc-viewer:get-startup-policy'") &&
+    preloadContent.includes("'agy-doc-viewer:clean-stale-tab'");
   const utilsMatches = utilsContent.match(/const __runAgyDocViewerRouter/g) || [];
   const hasHubAnchor = utilsContent.includes('getHubWebContents');
   const utilsCountOk = hasHubAnchor ? utilsMatches.length === 1 : utilsMatches.length <= 1;

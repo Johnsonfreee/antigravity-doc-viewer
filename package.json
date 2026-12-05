@@ -16,7 +16,10 @@
     "test:router": "node tests/doc-viewer-router.test.mjs",
     "router:apply": "node router-patch/apply-doc-viewer-router.mjs",
     "router:revert": "node router-patch/revert-doc-viewer-router.mjs",
-    "router:verify": "node router-patch/verify-doc-viewer-router.mjs"
+    "router:verify": "node router-patch/verify-doc-viewer-router.mjs",
+    "router:autostart:enable": "node router-patch/setup-autostart.mjs enable",
+    "router:autostart:disable": "node router-patch/setup-autostart.mjs disable",
+    "router:autostart:status": "node router-patch/setup-autostart.mjs status"
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^1.7.5",

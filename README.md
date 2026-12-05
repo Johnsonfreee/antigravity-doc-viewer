@@ -153,19 +153,26 @@ npm run install:plugin
 
 插件仓库自带独立的 Antigravity 主程序文档点击拦截补丁（位于 [router-patch/](router-patch/) 目录），**完全独立于汉化补丁**（与 `antigravity-zh-patch` 任意安装顺序均可无损共存）：
 
-- **一键启用**：完全退出 Antigravity 后双击运行 `router-patch/一键启用文档自动打开.bat`，或执行：
+- **一键启用（含自动运行）**：完全退出 Antigravity 后双击运行 `router-patch/一键启用文档自动打开.bat`（自动注入路由补丁并配置开机任务计划与每次启动前毫秒级自检），或分别执行：
   ```bash
   npm run router:apply
+  npm run router:autostart:enable
   ```
+- **独立开启 / 关闭 / 查看自动运行**（Windows）：双击运行 `router-patch/开启自动运行.bat` / `router-patch/关闭自动运行.bat`，或执行：
+  ```bash
+  npm run router:autostart:status
+  npm run router:autostart:disable
+  ```
+  自动运行通过共享启动器与 `antigravity-zh-patch` 自动汉化无缝协同，任一方开启或关闭都不会破坏另一方的快捷方式接管与自检任务。
 - **校验状态**：
   ```bash
   npm run router:verify
   ```
-- **精确移除**（仅卸载 Doc Viewer 拦截补丁，不破坏汉化补丁）：完全退出 Antigravity 后双击运行 `router-patch/一键移除文档自动打开.bat`，或执行：
+- **精确移除**（仅关闭 Doc Viewer 自动运行并卸载拦截补丁，不破坏汉化补丁及其自动汉化）：完全退出 Antigravity 后双击运行 `router-patch/一键移除文档自动打开.bat`，或执行：
   ```bash
   npm run router:revert
   ```
-- **交互控制**：按住 `Alt + 左键` 点击链接/文件可绕过拦截改用原生视图；侧栏顶部支持在 `Doc Viewer` 与 `原生视图` 间实时切换。
+- **交互控制**：仅当您在对话中显式点击支持的文档时，才会在右侧栏分栏打开 Doc Viewer（绝不自动接管对话或遮挡对话内容）；按住 `Alt + 左键` 点击对话中的文档链接/文件可绕过拦截改用原生视图。
 
 ---
 

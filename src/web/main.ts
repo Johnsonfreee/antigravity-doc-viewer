@@ -60,6 +60,15 @@ interface ViewerState {
     string,
     { page?: number; zoom?: number; fitMode?: 'width' | 'custom'; sheet?: string; scrollY?: number }
   >;
+  settings?: { restartBehavior: 'restore' | 'clean' };
+  openTabsByScope?: Record<
+    string,
+    {
+      tabs: Array<{ path: string; mode?: OfficeViewMode; sheet?: string }>;
+      activePath?: string;
+      updatedAt: number;
+    }
+  >;
 }
 
 interface OpenTab {
@@ -98,7 +107,13 @@ let quickRoots: Array<{ label: string; path: string }> = [];
 let currentEntries: FileEntry[] = [];
 let activeFilter = 'all';
 let searchQuery = '';
-let state: ViewerState = { recentFiles: [], bookmarks: [], filePrefs: {} };
+let state: ViewerState = {
+  recentFiles: [],
+  bookmarks: [],
+  filePrefs: {},
+  settings: { restartBehavior: 'restore' },
+  openTabsByScope: {},
+};
 let selectedSnippet = '';
 let currentZoom: 'fit' | number = 'fit';
 let floatPageCurrent = 1;
@@ -137,6 +152,7 @@ const fileListEl = $('#file-list');
 const outlineListEl = $('#outline-list');
 const bookmarksListEl = $('#bookmarks-list');
 const recentListEl = $('#recent-list');
+const clearRecentBtnEl = document.getElementById('btn-clear-recent') as HTMLButtonElement | null;
 const worktreePanelBodyEl = $('#worktree-panel-body');
 const viewerStageEl = $('#viewer-stage');
 const welcomeEl = $('#viewer-welcome');
@@ -155,11 +171,11 @@ const selectionPreviewEl = $('#selection-preview');
 const toastEl = $('#toast');
 
 let toastTimer: number | undefined;
-function showToast(msg: string) {
+function showToast(msg: string, durationMs = 2600) {
   toastEl.textContent = msg;
   toastEl.classList.remove('hidden');
   window.clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => toastEl.classList.add('hidden'), 2600);
+  toastTimer = window.setTimeout(() => toastEl.classList.add('hidden'), durationMs);
 }
 
 function formatSize(bytes: number): string {
@@ -253,6 +269,9 @@ function selectLeftDrawerTab(target: 'files' | 'outline' | 'history') {
   document.querySelectorAll('.drawer-pane').forEach((p) => {
     if (p.id.startsWith('drawer-')) p.classList.toggle('active', p.id === `drawer-${target}`);
   });
+  if (target === 'history') {
+    void refreshAndPruneHistory();
+  }
   syncDrawerBackdrop();
 }
 
@@ -260,6 +279,9 @@ function setLeftDrawerOpen(open: boolean) {
   drawerEl.classList.toggle('collapsed', !open);
   if (open && isNarrowViewport()) {
     rightDrawerEl.classList.add('collapsed');
+  }
+  if (open && document.getElementById('drawer-history')?.classList.contains('active')) {
+    void refreshAndPruneHistory();
   }
   syncDrawerBackdrop();
 }
@@ -285,6 +307,10 @@ function syncModeMenuChecks() {
       (z === 'fit' && currentZoom === 'fit') ||
       (z !== 'fit' && typeof currentZoom === 'number' && Math.abs(currentZoom - Number(z)) < 0.03);
     btn.classList.toggle('selected', match);
+  });
+  const restartBehavior = state.settings?.restartBehavior === 'clean' ? 'clean' : 'restore';
+  modeMenuEl.querySelectorAll<HTMLButtonElement>('[data-restart-behavior]').forEach((btn) => {
+    btn.classList.toggle('selected', btn.dataset.restartBehavior === restartBehavior);
   });
   $('#btn-toggle-fit').classList.toggle('active', currentZoom === 'fit');
 }
@@ -480,11 +506,72 @@ function renderOutline(items: OutlineNode[]) {
   }
 }
 
+let pruneInFlight: Promise<void> | null = null;
+
+async function refreshAndPruneHistory(): Promise<void> {
+  if (pruneInFlight) return pruneInFlight;
+  pruneInFlight = (async () => {
+    try {
+      const res = await mcp.callTool<{ state: ViewerState; removedPaths?: string[] }>(
+        'app_manage_recent_files',
+        { action: 'prune' },
+      );
+      if (res?.state) {
+        state = res.state;
+        renderHistory();
+      }
+    } catch {
+      // Ignore background prune errors
+    } finally {
+      pruneInFlight = null;
+    }
+  })();
+  return pruneInFlight;
+}
+
+async function removeRecentEntry(filePath: string): Promise<void> {
+  try {
+    const res = await mcp.callTool<{ state: ViewerState }>(
+      'app_manage_recent_files',
+      { action: 'remove', path: filePath },
+    );
+    if (res?.state) {
+      state = res.state;
+    } else {
+      state.recentFiles = state.recentFiles.filter((r) => r.path.toLowerCase() !== filePath.toLowerCase());
+    }
+    renderHistory();
+    showToast('已删除访问记录');
+  } catch (err) {
+    showToast(`删除失败：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+async function clearRecentHistory(): Promise<void> {
+  if (!state.recentFiles.length) return;
+  try {
+    const res = await mcp.callTool<{ state: ViewerState }>(
+      'app_manage_recent_files',
+      { action: 'clear' },
+    );
+    if (res?.state) {
+      state = res.state;
+    } else {
+      state.recentFiles = [];
+    }
+    renderHistory();
+    showToast('已清空访问记录');
+  } catch (err) {
+    showToast(`清空失败：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
 function renderHistory() {
   const renderSection = (
     target: HTMLElement,
     items: Array<{ path: string; name: string; kind: string }>,
     emptyText: string,
+    mode: 'bookmark' | 'recent',
   ) => {
     if (!items.length) {
       target.innerHTML = `<div class="empty-hint">${emptyText}</div>`;
@@ -492,17 +579,43 @@ function renderHistory() {
     }
     target.innerHTML = '';
     for (const item of items) {
+      const row = document.createElement('div');
+      row.className = 'file-item-row';
+
       const btn = document.createElement('button');
+      btn.type = 'button';
       btn.className = 'file-item';
       btn.title = item.path;
       const ext = item.name.includes('.') ? item.name.slice(item.name.lastIndexOf('.')).toLowerCase() : '';
-      btn.innerHTML = `<span class="file-badge ${item.kind}">${kindBadgeLabel(item.kind, ext)}</span><span class="file-name">${item.name}</span>`;
+      btn.innerHTML = `<span class="file-badge ${item.kind}">${kindBadgeLabel(item.kind, ext)}</span><span class="file-name">${escapeHtml(item.name)}</span>`;
       btn.addEventListener('click', () => void openDiskFile(item.path));
-      target.appendChild(btn);
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'file-item-del';
+      delBtn.textContent = '×';
+      delBtn.title = mode === 'bookmark' ? '取消收藏' : '删除此访问记录';
+      delBtn.setAttribute('aria-label', delBtn.title);
+      delBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (mode === 'bookmark') {
+          state.bookmarks = state.bookmarks.filter((b) => b.path.toLowerCase() !== item.path.toLowerCase());
+          renderHistory();
+          scheduleSaveState({ bookmarks: state.bookmarks });
+          showToast('已取消收藏');
+        } else {
+          void removeRecentEntry(item.path);
+        }
+      });
+
+      row.appendChild(btn);
+      row.appendChild(delBtn);
+      target.appendChild(row);
     }
   };
-  renderSection(bookmarksListEl, state.bookmarks, '暂无收藏文档');
-  renderSection(recentListEl, state.recentFiles, '暂无最近打开文档');
+  renderSection(bookmarksListEl, state.bookmarks, '暂无收藏文档', 'bookmark');
+  renderSection(recentListEl, state.recentFiles, '暂无最近打开文档', 'recent');
+  clearRecentBtnEl?.classList.toggle('hidden', state.recentFiles.length === 0);
 }
 
 async function refreshRightWorktreePanel() {
@@ -678,11 +791,48 @@ function scheduleSaveState(patch: Partial<ViewerState>) {
     ...(patch.filePrefs
       ? { filePrefs: { ...(pendingStatePatch.filePrefs ?? {}), ...patch.filePrefs } }
       : {}),
+    ...(patch.openTabsByScope
+      ? { openTabsByScope: { ...(pendingStatePatch.openTabsByScope ?? {}), ...patch.openTabsByScope } }
+      : {}),
+    ...(patch.settings
+      ? { settings: { ...(pendingStatePatch.settings ?? { restartBehavior: 'restore' }), ...patch.settings } }
+      : {}),
   };
   window.clearTimeout(stateSaveTimer);
   stateSaveTimer = window.setTimeout(() => {
     void flushStateSave();
   }, 400);
+}
+
+let isRestoringSessionTabs = false;
+
+function getSessionScopeKey(): string {
+  return mcp.getBridgeScope() || 'default';
+}
+
+function persistOpenTabs(immediate = false): void {
+  if (isRestoringSessionTabs) return;
+  const scope = getSessionScopeKey();
+  const persistedTabs = tabs
+    .filter((t): t is OpenTab & { path: string } => Boolean(t.path) && !t.isTempDrop)
+    .slice(0, 15)
+    .map((t) => ({
+      path: t.path,
+      mode: t.mode,
+      ...(t.sheet ? { sheet: t.sheet } : {}),
+    }));
+  const active = activeTab();
+  const activePath = active?.path && !active.isTempDrop ? active.path : persistedTabs[0]?.path;
+  const session = {
+    tabs: persistedTabs,
+    ...(activePath ? { activePath } : {}),
+    updatedAt: Date.now(),
+  };
+  state.openTabsByScope = { ...(state.openTabsByScope ?? {}), [scope]: session };
+  scheduleSaveState({ openTabsByScope: { [scope]: session } });
+  if (immediate) {
+    void flushStateSave();
+  }
 }
 
 async function navigateDir(dirPath: string) {
@@ -753,6 +903,7 @@ async function switchActiveMode(mode: OfficeViewMode) {
   else if (activeSlideCtrl) await activeSlideCtrl.setMode(mode);
   else showToast('当前文件类型仅支持阅读模式');
   syncFloatingCapsule();
+  persistOpenTabs();
 }
 
 async function handleWorktreeApprove() {
@@ -828,6 +979,7 @@ async function activateTab(tabId: string) {
               state.filePrefs[tab.path] = { ...state.filePrefs[tab.path], sheet };
               scheduleSaveState({ filePrefs: { [tab.path]: state.filePrefs[tab.path] } });
             }
+            persistOpenTabs();
           },
           onWorktreeChanged: () => void refreshRightWorktreePanel(),
           onToast: showToast,
@@ -863,7 +1015,7 @@ async function activateTab(tabId: string) {
         filePath: tab.path,
         totalBytes: tab.size,
         rawBuffer: tab.rawBuffer,
-        initialPage: tab.page ?? prefs?.page ?? 1,
+        initialPage: tab.page ?? 1,
         initialZoom: prefs?.zoom,
         initialFitMode: prefs?.fitMode,
         onOutline: renderOutline,
@@ -872,10 +1024,6 @@ async function activateTab(tabId: string) {
           floatPageCurrent = page;
           floatPageTotal = totalPages;
           syncFloatingCapsule();
-          if (tab.path) {
-            state.filePrefs[tab.path] = { ...state.filePrefs[tab.path], page };
-            scheduleSaveState({ filePrefs: { [tab.path]: state.filePrefs[tab.path] } });
-          }
         },
         onZoomChange: (zoom, fitMode) => {
           currentZoom = fitMode === 'width' ? 'fit' : Number(zoom.toFixed(2));
@@ -990,6 +1138,7 @@ async function activateTab(tabId: string) {
   }
 
   void refreshRightWorktreePanel();
+  persistOpenTabs();
 }
 
 function isOfficeKind(kind: string): boolean {
@@ -1067,6 +1216,7 @@ function closeTab(tabId: string) {
   } else {
     renderTabs();
   }
+  persistOpenTabs(true);
 }
 
 async function openDiskFile(
@@ -1110,12 +1260,14 @@ async function openDiskFile(
         syncFloatingCapsule();
         if (opts.page && activePdfCtrl) activePdfCtrl.goToPage(opts.page);
         if (opts.page && activeSlideCtrl) activeSlideCtrl.goToSlide(opts.page);
+        persistOpenTabs();
         return true;
       }
 
       await activateTab(existing.id);
       if (opts.page && activePdfCtrl) activePdfCtrl.goToPage(opts.page);
       if (opts.page && activeSlideCtrl) activeSlideCtrl.goToSlide(opts.page);
+      persistOpenTabs();
       return true;
     }
 
@@ -1134,9 +1286,27 @@ async function openDiskFile(
     };
     tabs.push(tab);
     await activateTab(tab.id);
+    persistOpenTabs();
     return true;
   } catch (err) {
-    showToast(`打开失败：${err instanceof Error ? err.message : String(err)}`);
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/ENOENT|不存在|已移动|已被删除|移动至其他目录|not found|no such file/i.test(msg)) {
+      const targetKey = filePath.toLowerCase();
+      const beforeLen = state.recentFiles.length;
+      state.recentFiles = state.recentFiles.filter((r) => r.path.toLowerCase() !== targetKey);
+      if (state.recentFiles.length !== beforeLen) {
+        renderHistory();
+      }
+      void refreshAndPruneHistory();
+      showToast(
+        msg.includes('对应文件已被删除或者移动至其他目录')
+          ? msg
+          : `对应文件已被删除或者移动至其他目录：${filePath}`,
+        4200,
+      );
+      return false;
+    }
+    showToast(`打开失败：${msg}`);
     return false;
   }
 }
@@ -1611,6 +1781,12 @@ function wireEvents() {
   });
 
   window.addEventListener('resize', syncDrawerBackdrop);
+  window.addEventListener('pagehide', () => {
+    void flushStateSave();
+  });
+  window.addEventListener('beforeunload', () => {
+    void flushStateSave();
+  });
 
   // Smart path display <-> editable path input
   pathBoxEl.addEventListener('click', () => {
@@ -1709,6 +1885,25 @@ function wireEvents() {
       const z = btn.dataset.zoom!;
       const zoomVal: 'fit' | number = z === 'fit' ? 'fit' : Number(z);
       applyZoomToActiveViewer(zoomVal);
+    });
+  });
+
+  modeMenuEl.querySelectorAll<HTMLButtonElement>('[data-restart-behavior]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const behavior = btn.dataset.restartBehavior === 'clean' ? 'clean' : 'restore';
+      state.settings = { restartBehavior: behavior };
+      syncModeMenuChecks();
+      scheduleSaveState({ settings: { restartBehavior: behavior } });
+      if (behavior === 'restore') {
+        persistOpenTabs(true);
+      } else {
+        void flushStateSave();
+      }
+      showToast(
+        behavior === 'restore'
+          ? '已设为：重启时恢复上次打开的文档'
+          : '已设为：启动自动清理失效标签',
+      );
     });
   });
 
@@ -1826,6 +2021,8 @@ function wireEvents() {
   $('#wt-compare-btn').addEventListener('click', () => void switchActiveMode('compare'));
   $('#wt-approve-btn').addEventListener('click', () => void handleWorktreeApprove());
   $('#wt-discard-btn').addEventListener('click', () => void handleWorktreeDiscard());
+
+  clearRecentBtnEl?.addEventListener('click', () => void clearRecentHistory());
 
   document.querySelectorAll<HTMLButtonElement>('.drawer-tab').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -2012,10 +2209,79 @@ function wireEvents() {
   });
 }
 
+async function restoreSessionTabs(removedScopePaths?: string[]): Promise<void> {
+  const scope = getSessionScopeKey();
+  const saved = state.openTabsByScope?.[scope];
+  if (!saved) {
+    const fallbackPath = mcp.getBridgeInitialPath();
+    if (fallbackPath) {
+      await openDiskFile(fallbackPath, {
+        page: mcp.getBridgeInitialPage() ?? 1,
+        sheet: mcp.getBridgeInitialSheet(),
+        recordRecent: false,
+      });
+    }
+    return;
+  }
+
+  if (saved.tabs.length === 0) {
+    if (removedScopePaths && removedScopePaths.length > 0) {
+      showToast('上次打开的文档已被删除或者移动至其他目录', 4200);
+    }
+    return;
+  }
+
+  let targetActivateId: string | null = null;
+  isRestoringSessionTabs = true;
+  try {
+    const preferredKey = saved.activePath?.toLowerCase() ?? '';
+    for (const entry of saved.tabs) {
+      try {
+        const res = await mcp.callTool<{
+          file: { path: string; name: string; dir: string; ext: string; kind: string; size: number };
+          worktree?: WorktreeMeta | null;
+        }>('app_open_file_meta', { path: entry.path, recordRecent: false });
+        if (tabs.some((t) => t.path && t.path.toLowerCase() === res.file.path.toLowerCase())) {
+          continue;
+        }
+        const tab: OpenTab = {
+          id: `disk:${res.file.path}`,
+          path: res.file.path,
+          name: res.file.name,
+          kind: res.file.kind,
+          ext: res.file.ext,
+          size: res.file.size,
+          sheet: entry.sheet,
+          mode: entry.mode ?? 'print',
+          worktree: res.worktree ?? null,
+        };
+        tabs.push(tab);
+        if (!targetActivateId) targetActivateId = tab.id;
+        if (preferredKey && res.file.path.toLowerCase() === preferredKey) {
+          targetActivateId = tab.id;
+        }
+      } catch {
+        // Ignore individually missing or unreadable files
+      }
+    }
+    renderTabs();
+    if (targetActivateId) {
+      await activateTab(targetActivateId);
+    }
+  } finally {
+    isRestoringSessionTabs = false;
+  }
+
+  if (tabs.length > 0) {
+    persistOpenTabs(false);
+  }
+}
+
 async function bootstrap() {
   wireEvents();
   syncFloatingCapsule();
   let handledInitialToolResult = false;
+  let bridgeOpenChain: Promise<unknown> = Promise.resolve();
 
   await mcp.connect({
     onToolInput(args) {
@@ -2038,6 +2304,7 @@ async function bootstrap() {
       if (payload.state) {
         state = payload.state as ViewerState;
         renderHistory();
+        syncModeMenuChecks();
       }
       if (typeof payload.rootDir === 'string' && payload.rootDir) {
         await navigateDir(payload.rootDir);
@@ -2048,13 +2315,20 @@ async function bootstrap() {
           page: typeof payload.initialPage === 'number' ? payload.initialPage : undefined,
           sheet: typeof payload.initialSheet === 'string' ? payload.initialSheet : undefined,
         });
+      } else if (mcp.isBridgeRestored()) {
+        const removedScope = Array.isArray(payload.removedScopePaths)
+          ? (payload.removedScopePaths as string[])
+          : undefined;
+        await restoreSessionTabs(removedScope);
       }
     },
     onToolCancelled(reason) {
       showToast(reason ? `已取消：${reason}` : '操作已取消');
     },
-    async onBridgeOpenFile({ path: filePath, page, sheet }) {
-      await openDiskFile(filePath, { page, sheet });
+    onBridgeOpenFile({ path: filePath, page, sheet }) {
+      bridgeOpenChain = bridgeOpenChain
+        .then(() => openDiskFile(filePath, { page, sheet }))
+        .catch(() => {});
     },
   });
 
@@ -2062,10 +2336,16 @@ async function bootstrap() {
 
   window.addEventListener('focus', () => {
     void syncActiveWorktreeStatus();
+    if (!drawerEl.classList.contains('collapsed') && document.getElementById('drawer-history')?.classList.contains('active')) {
+      void refreshAndPruneHistory();
+    }
   });
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
       void syncActiveWorktreeStatus();
+      if (!drawerEl.classList.contains('collapsed') && document.getElementById('drawer-history')?.classList.contains('active')) {
+        void refreshAndPruneHistory();
+      }
     }
   });
   window.setInterval(() => {
@@ -2080,6 +2360,7 @@ async function bootstrap() {
       const stRes = await mcp.callTool<{ state: ViewerState }>('app_get_state');
       state = stRes.state;
       renderHistory();
+      syncModeMenuChecks();
       await navigateDir(state.lastRootDir || '.');
       if (!activeTabId && window.innerWidth > 760) {
         setLeftDrawerOpen(true);

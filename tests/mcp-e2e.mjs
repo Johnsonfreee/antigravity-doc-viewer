@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import { existsSync } from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import * as esbuild from 'esbuild';
 import JSZip from 'jszip';
 import * as XLSX from 'xlsx';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -226,6 +228,75 @@ async function main() {
     assert.equal(pdfOpen.structuredContent.file.path, pdfPath);
     assert.equal(pdfOpen.structuredContent.initialPage, 2);
     assert.ok(Buffer.byteLength(JSON.stringify(pdfOpen), 'utf-8') < 1024 * 1024);
+
+    // 3b. PDF reopen without explicit page always starts on page 1 (ignoring stale filePrefs.page)
+    await client.callTool({
+      name: 'app_save_state',
+      arguments: {
+        filePrefs: {
+          [pdfPath]: { page: 2, zoom: 1.05, fitMode: 'custom' },
+        },
+      },
+    });
+    const pdfReopen = await client.callTool({
+      name: 'open_document_viewer',
+      arguments: { path: 'docs/sample.pdf' },
+    });
+    assert.ok(!pdfReopen.isError);
+    assert.equal(pdfReopen.structuredContent.initialPage, 1);
+    assert.equal(pdfReopen.structuredContent.state.filePrefs[pdfPath]?.zoom, 1.05);
+
+    // 3c. Unit check for pickCurrentPdfPage scroll-based page tracking
+    const trackerSrc = await fs.readFile(path.join(repoRoot, 'src', 'web', 'viewers', 'pdfPageTracker.ts'), 'utf-8');
+    const { code: trackerJs } = esbuild.transformSync(trackerSrc, { loader: 'ts', format: 'esm' });
+    const { pickCurrentPdfPage } = await import(
+      `data:text/javascript;base64,${Buffer.from(trackerJs, 'utf-8').toString('base64')}`
+    );
+    assert.equal(
+      pickCurrentPdfPage(
+        [{ page: 1, top: 16, bottom: 616 }, { page: 2, top: 634, bottom: 1234 }],
+        0,
+        900,
+        0,
+      ),
+      1,
+    );
+    assert.equal(
+      pickCurrentPdfPage(
+        [{ page: 1, top: 0, bottom: 600 }, { page: 2, top: 618, bottom: 1218 }],
+        0,
+        900,
+        16,
+      ),
+      1,
+    );
+    assert.equal(
+      pickCurrentPdfPage(
+        [{ page: 1, top: 16, bottom: 366 }, { page: 2, top: 384, bottom: 734 }],
+        0,
+        900,
+        10,
+      ),
+      1,
+    );
+    assert.equal(
+      pickCurrentPdfPage(
+        [{ page: 1, top: -400, bottom: 200 }, { page: 2, top: 218, bottom: 818 }],
+        0,
+        900,
+        416,
+      ),
+      2,
+    );
+    assert.equal(
+      pickCurrentPdfPage(
+        [{ page: 1, top: -500, bottom: 900 }, { page: 2, top: 918, bottom: 1518 }],
+        0,
+        900,
+        516,
+      ),
+      1,
+    );
 
     // 4. list_documents & app_list_dir & app_search_files
     const listDocs = await client.callTool({ name: 'list_documents', arguments: { dir: fixtureDir } });
@@ -715,6 +786,267 @@ async function main() {
     const bridgeBlockedTool = await callBridgeTool('office_edit_docx', { path: docxPath });
     assert.equal(bridgeBlockedTool.isError, true);
 
+    // 15. Recent History Delete & Auto-Prune for Deleted / Moved Files
+    const histKeepPath = path.join(fixtureDir, 'docs', 'hist-keep.md');
+    const histDeletePath = path.join(fixtureDir, 'docs', 'hist-delete.md');
+    const histMoveSrcPath = path.join(fixtureDir, 'docs', 'hist-move-src.md');
+    const histMoveDestDir = path.join(fixtureDir, 'docs', 'moved');
+    const histMoveDestPath = path.join(histMoveDestDir, 'hist-moved.md');
+    await fs.mkdir(histMoveDestDir, { recursive: true });
+    await fs.writeFile(histKeepPath, '# Keep\n', 'utf-8');
+    await fs.writeFile(histDeletePath, '# Delete me\n', 'utf-8');
+    await fs.writeFile(histMoveSrcPath, '# Move me\n', 'utf-8');
+
+    for (const p of [histKeepPath, histDeletePath, histMoveSrcPath]) {
+      const mRes = await client.callTool({
+        name: 'app_open_file_meta',
+        arguments: { path: p, recordRecent: true },
+      });
+      assert.notEqual(mRes.isError, true);
+    }
+
+    // 删除 histDeletePath 并将 histMoveSrcPath 移动到其他目录
+    await fs.unlink(histDeletePath);
+    await fs.rename(histMoveSrcPath, histMoveDestPath);
+
+    const prunedStateRes = await client.callTool({ name: 'app_get_state', arguments: {} });
+    assert.notEqual(prunedStateRes.isError, true);
+    const prunedPaths = (prunedStateRes.structuredContent.state.recentFiles || []).map((r) => r.path.toLowerCase());
+    assert.ok(prunedPaths.includes(path.normalize(histKeepPath).toLowerCase()), 'Existing file must stay in recentFiles');
+    assert.equal(prunedPaths.includes(path.normalize(histDeletePath).toLowerCase()), false, 'Deleted file must auto-prune on app_get_state');
+    assert.equal(prunedPaths.includes(path.normalize(histMoveSrcPath).toLowerCase()), false, 'Moved file old path must auto-prune on app_get_state');
+
+    // 再测试 open_document_viewer 也会自动清理已删除记录
+    const histTempDelete2 = path.join(fixtureDir, 'docs', 'hist-delete2.md');
+    await fs.writeFile(histTempDelete2, '# Temp 2\n', 'utf-8');
+    await client.callTool({ name: 'app_open_file_meta', arguments: { path: histTempDelete2, recordRecent: true } });
+    await fs.unlink(histTempDelete2);
+
+    const openViewerPrune = await client.callTool({ name: 'open_document_viewer', arguments: { path: histKeepPath } });
+    assert.notEqual(openViewerPrune.isError, true);
+    const afterOpenPaths = (openViewerPrune.structuredContent.state.recentFiles || []).map((r) => r.path.toLowerCase());
+    assert.equal(afterOpenPaths.includes(path.normalize(histTempDelete2).toLowerCase()), false, 'open_document_viewer must auto-prune deleted file');
+
+    // app_open_file_meta 打开刚被删除的记录时应报错并自动从访问记录移除
+    const histTempDelete3 = path.join(fixtureDir, 'docs', 'hist-delete3.md');
+    await fs.writeFile(histTempDelete3, '# Temp 3\n', 'utf-8');
+    await client.callTool({ name: 'app_open_file_meta', arguments: { path: histTempDelete3, recordRecent: true } });
+    await fs.unlink(histTempDelete3);
+    const openDeletedMeta = await client.callTool({
+      name: 'app_open_file_meta',
+      arguments: { path: histTempDelete3, recordRecent: true },
+    });
+    assert.equal(openDeletedMeta.isError, true);
+    const openDeletedMetaText = (openDeletedMeta.content || []).map((c) => c.text || '').join('\n');
+    assert.ok(
+      openDeletedMetaText.includes('对应文件已被删除或者移动至其他目录'),
+      `Missing-file error should mention moved/deleted message, got: ${openDeletedMetaText}`,
+    );
+    const openDeletedViewer = await client.callTool({
+      name: 'open_document_viewer',
+      arguments: { path: histTempDelete3 },
+    });
+    assert.equal(openDeletedViewer.isError, true);
+    const openDeletedViewerText = (openDeletedViewer.content || []).map((c) => c.text || '').join('\n');
+    assert.ok(
+      openDeletedViewerText.includes('对应文件已被删除或者移动至其他目录'),
+      `open_document_viewer missing-file error should mention moved/deleted message, got: ${openDeletedViewerText}`,
+    );
+    const afterMissingMetaState = await client.callTool({ name: 'app_get_state', arguments: {} });
+    assert.equal(
+      (afterMissingMetaState.structuredContent.state.recentFiles || []).some(
+        (r) => r.path.toLowerCase() === path.normalize(histTempDelete3).toLowerCase(),
+      ),
+      false,
+    );
+
+    // 通过 MCP stdio 与 Loopback Bridge 测试 app_manage_recent_files (remove / prune / clear)
+    await callBridgeTool('app_open_file_meta', { path: histMoveDestPath, recordRecent: true });
+    const bridgePrune = await callBridgeTool('app_manage_recent_files', { action: 'prune' });
+    assert.equal(bridgePrune.ok, true);
+    const bridgeRemove = await callBridgeTool('app_manage_recent_files', { action: 'remove', path: histKeepPath });
+    assert.equal(bridgeRemove.ok, true);
+    assert.equal(
+      (bridgeRemove.structuredContent.state.recentFiles || []).some(
+        (r) => r.path.toLowerCase() === path.normalize(histKeepPath).toLowerCase(),
+      ),
+      false,
+      'app_manage_recent_files remove must delete target entry',
+    );
+    const bridgeClear = await callBridgeTool('app_manage_recent_files', { action: 'clear' });
+    assert.equal(bridgeClear.ok, true);
+    assert.equal((bridgeClear.structuredContent.state.recentFiles || []).length, 0, 'clear must empty recentFiles');
+
+    // 16. Loopback SSE /api/events + /api/open live push & pending-buffer delivery
+    const sseUnauth = await fetch(`${rt.origin}/api/events`);
+    assert.equal(sseUnauth.status, 403);
+    await sseUnauth.body?.cancel();
+
+    const connectSse = (sseUrl) =>
+      new Promise((resolve, reject) => {
+        const req = http.get(sseUrl, (res) => {
+          if (res.statusCode !== 200) {
+            res.resume();
+            reject(new Error(`Unexpected SSE status ${res.statusCode}`));
+            return;
+          }
+          let buf = '';
+          const waiters = [];
+          const checkWaiters = () => {
+            for (let i = waiters.length - 1; i >= 0; i--) {
+              if (waiters[i].pred(buf)) {
+                const w = waiters.splice(i, 1)[0];
+                clearTimeout(w.timer);
+                w.resolve(buf);
+              }
+            }
+          };
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => {
+            buf += chunk;
+            checkWaiters();
+          });
+          resolve({
+            headers: res.headers,
+            close: () => {
+              for (const w of waiters.splice(0)) clearTimeout(w.timer);
+              try { req.destroy(); } catch {}
+              try { res.destroy(); } catch {}
+            },
+            waitFor: (pred, timeoutMs = 4000) => {
+              if (pred(buf)) return Promise.resolve(buf);
+              return new Promise((resWait, rejWait) => {
+                const timer = setTimeout(() => {
+                  const idx = waiters.findIndex((w) => w.resolve === resWait);
+                  if (idx !== -1) waiters.splice(idx, 1);
+                  rejWait(new Error(`Timed out waiting for SSE chunk, got:\n${buf}`));
+                }, timeoutMs);
+                waiters.push({ pred, resolve: resWait, reject: rejWait, timer });
+              });
+            },
+          });
+        });
+        req.on('error', reject);
+      });
+
+    const sseLive = await connectSse(
+      `${rt.origin}/api/events?dv_token=${encodeURIComponent(rt.token)}&dv_scope=${encodeURIComponent('c:e2e-live')}`,
+    );
+    try {
+      assert.match(String(sseLive.headers['content-type'] || ''), /text\/event-stream/);
+      await sseLive.waitFor((b) => b.includes(': connected'));
+      const pushResp = await fetch(`${rt.origin}/api/open`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-doc-viewer-token': rt.token,
+        },
+        body: JSON.stringify({ path: pdfPath, page: 2, scope: 'c:e2e-live', theme: 'dark' }),
+      });
+      assert.equal(pushResp.status, 200);
+      const pushJson = await pushResp.json();
+      assert.equal(pushJson.ok, true);
+      assert.equal(pushJson.delivered, true);
+      assert.ok(pushJson.clients >= 1);
+
+      const sseBody = await sseLive.waitFor((b) => b.includes('event: dv-open') && b.includes(path.basename(pdfPath)));
+      const dataLine = sseBody.split(/\r?\n/).find((l) => l.startsWith('data: '));
+      assert.ok(dataLine, 'SSE stream must contain data: JSON line');
+      const evtPayload = JSON.parse(dataLine.slice('data: '.length));
+      assert.equal(evtPayload.path, pdfPath);
+      assert.equal(evtPayload.page, 2);
+      assert.equal(evtPayload.theme, 'dark');
+    } finally {
+      sseLive.close();
+    }
+
+    // Pending buffer flush: push while disconnected -> connect later -> receive immediately
+    const pendingResp = await fetch(`${rt.origin}/api/open`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-doc-viewer-token': rt.token,
+      },
+      body: JSON.stringify({ path: docxPath, scope: 'c:e2e-pending', theme: 'light' }),
+    });
+    assert.equal(pendingResp.status, 200);
+    const pendingJson = await pendingResp.json();
+    assert.equal(pendingJson.ok, true);
+    assert.equal(pendingJson.delivered, false);
+    assert.equal(pendingJson.clients, 0);
+
+    const ssePending = await connectSse(
+      `${rt.origin}/api/events?dv_token=${encodeURIComponent(rt.token)}&dv_scope=${encodeURIComponent('c:e2e-pending')}`,
+    );
+    try {
+      const pendingBody = await ssePending.waitFor((b) => b.includes('event: dv-open') && b.includes(path.basename(docxPath)));
+      const pLine = pendingBody.split(/\r?\n/).find((l) => l.startsWith('data: '));
+      assert.ok(pLine);
+      const pObj = JSON.parse(pLine.slice('data: '.length));
+      assert.equal(pObj.path, docxPath);
+      assert.equal(pObj.theme, 'light');
+    } finally {
+      ssePending.close();
+    }
+
+    // 17. Per-scope multi-tab session persistence, restartBehavior toggle & missing tab auto-prune
+    const tabKeepPath = path.join(fixtureDir, 'docs', 'session-keep.md');
+    const tabDropPath = path.join(fixtureDir, 'docs', 'session-drop.md');
+    await fs.writeFile(tabKeepPath, '# Session Keep\n', 'utf-8');
+    await fs.writeFile(tabDropPath, '# Session Drop\n', 'utf-8');
+    const sessionScopeKey = 'c:session-e2e';
+    const saveCleanRes = await client.callTool({
+      name: 'app_save_state',
+      arguments: {
+        settings: { restartBehavior: 'clean' },
+        openTabsByScope: {
+          [sessionScopeKey]: {
+            tabs: [
+              { path: tabDropPath, mode: 'print' },
+              { path: tabKeepPath, mode: 'edit', sheet: 'S1' },
+            ],
+            activePath: tabDropPath,
+            updatedAt: Date.now(),
+          },
+        },
+      },
+    });
+    assert.notEqual(saveCleanRes.isError, true);
+    assert.equal(saveCleanRes.structuredContent.state.settings.restartBehavior, 'clean');
+    assert.equal(saveCleanRes.structuredContent.state.openTabsByScope[sessionScopeKey].tabs.length, 2);
+
+    const saveRestoreRes = await client.callTool({
+      name: 'app_save_state',
+      arguments: { settings: { restartBehavior: 'restore' } },
+    });
+    assert.notEqual(saveRestoreRes.isError, true);
+    assert.equal(saveRestoreRes.structuredContent.state.settings.restartBehavior, 'restore');
+
+    await fs.unlink(tabDropPath);
+    const restorePruneRes = await client.callTool({ name: 'open_document_viewer', arguments: {} });
+    assert.notEqual(restorePruneRes.isError, true);
+    assert.ok(
+      Array.isArray(restorePruneRes.structuredContent.removedScopePaths) &&
+        restorePruneRes.structuredContent.removedScopePaths.some(
+          (p) => path.normalize(p).toLowerCase() === path.normalize(tabDropPath).toLowerCase(),
+        ),
+      'open_document_viewer({}) must report pruned deleted session tab path',
+    );
+    const survivedSession = restorePruneRes.structuredContent.state.openTabsByScope[sessionScopeKey];
+    assert.ok(survivedSession, 'Session entry must remain after pruning missing tab');
+    assert.equal(survivedSession.tabs.length, 1);
+    assert.equal(
+      path.normalize(survivedSession.tabs[0].path).toLowerCase(),
+      path.normalize(tabKeepPath).toLowerCase(),
+    );
+    assert.equal(survivedSession.tabs[0].mode, 'edit');
+    assert.equal(survivedSession.tabs[0].sheet, 'S1');
+    assert.equal(
+      path.normalize(survivedSession.activePath).toLowerCase(),
+      path.normalize(tabKeepPath).toLowerCase(),
+      'activePath must update to surviving tab when previous activePath was deleted',
+    );
+
     await client.close();
     for (let i = 0; i < 20 && existsSync(runtimePath); i++) {
       await new Promise((r) => setTimeout(r, 50));
@@ -777,7 +1109,7 @@ async function main() {
       }
     }
 
-    console.log('[e2e] All 14 Office, Legacy, Open-With, Drag-Drop & Loopback Bridge end-to-end test groups passed!');
+    console.log('[e2e] All 15 Office, Legacy, Open-With, Drag-Drop, History Prune & Loopback Bridge end-to-end test groups passed!');
   } finally {
     await client.close().catch(() => {});
     await fs.rm(tmpRoot, { recursive: true, force: true });

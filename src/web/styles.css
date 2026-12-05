@@ -733,6 +733,13 @@ body {
   margin: 3px 4px;
 }
 
+.menu-section-label {
+  padding: 4px 10px 2px;
+  font-size: 11px;
+  color: var(--fg-3);
+  user-select: none;
+}
+
 /* Workspace Split & Drawers */
 .workspace {
   flex: 1;
@@ -999,6 +1006,69 @@ body {
   color: var(--fg-3);
   text-transform: uppercase;
   letter-spacing: 0.04em;
+}
+
+.section-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-right: 8px;
+}
+
+.section-action-btn {
+  border: none;
+  background: transparent;
+  color: var(--fg-3);
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: background 110ms ease, color 110ms ease;
+}
+
+.section-action-btn:hover {
+  background: var(--bg-danger);
+  color: var(--fg-danger);
+}
+
+.file-item-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  width: 100%;
+}
+
+.file-item-row .file-item {
+  flex: 1;
+  min-width: 0;
+}
+
+.file-item-del {
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--fg-3);
+  font-size: 13px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 110ms ease, background 110ms ease, color 110ms ease;
+}
+
+.file-item-row:hover .file-item-del,
+.file-item-row:focus-within .file-item-del {
+  opacity: 1;
+}
+
+.file-item-del:hover {
+  background: var(--bg-danger);
+  color: var(--fg-danger);
 }
 
 .file-item {
@@ -2225,11 +2295,15 @@ body {
   left: 50%;
   transform: translateX(-50%);
   z-index: 60;
-  padding: 6px 14px;
-  border-radius: 999px;
+  max-width: min(92vw, 480px);
+  padding: 8px 14px;
+  border-radius: 12px;
   background: var(--accent);
   color: #ffffff;
   font-size: 12px;
+  line-height: 1.45;
+  word-break: break-word;
+  text-align: center;
   box-shadow: var(--float-shadow);
   pointer-events: none;
 }

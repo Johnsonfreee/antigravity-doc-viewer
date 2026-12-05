@@ -1,5 +1,7 @@
 node_modules/
 dist/
 *.log
+router-patch/startup-check.vbs
+router-patch/launch-doc-viewer.vbs
 .DS_Store
 Thumbs.db

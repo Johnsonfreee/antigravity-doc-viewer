@@ -69,8 +69,11 @@ export class LoopbackViewerBridge {
   private readonly previewOrigin: string | null;
   private readonly callTool: LoopbackBridgeOptions['callTool'];
   private readonly token: string;
+  private readonly eventClients = new Set<{ res: http.ServerResponse; scope: string }>();
+  private readonly pendingOpenByScope = new Map<string, { payload: Record<string, unknown>; expiresAt: number }>();
 
   private server: http.Server | null = null;
+  private heartbeatTimer: NodeJS.Timeout | null = null;
   private port = 0;
   private origin: string | null = null;
   private runtimeWritten = false;
@@ -163,9 +166,59 @@ export class LoopbackViewerBridge {
     }
   }
 
+  private ensureHeartbeat(): void {
+    if (this.heartbeatTimer || this.eventClients.size === 0) return;
+    this.heartbeatTimer = setInterval(() => {
+      if (this.eventClients.size === 0) {
+        this.stopHeartbeat();
+        return;
+      }
+      for (const client of Array.from(this.eventClients)) {
+        if (client.res.writableEnded || client.res.destroyed) {
+          this.eventClients.delete(client);
+          continue;
+        }
+        try {
+          client.res.write(': ping\n\n');
+        } catch {
+          this.eventClients.delete(client);
+        }
+      }
+      if (this.eventClients.size === 0) {
+        this.stopHeartbeat();
+      }
+    }, 25000);
+    this.heartbeatTimer.unref?.();
+  }
+
+  private stopHeartbeat(): void {
+    if (!this.heartbeatTimer) return;
+    clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = null;
+  }
+
+  private pruneExpiredPendingOpens(now = Date.now()): void {
+    for (const [key, entry] of this.pendingOpenByScope.entries()) {
+      if (entry.expiresAt <= now) {
+        this.pendingOpenByScope.delete(key);
+      }
+    }
+  }
+
   async close(): Promise<void> {
     const srv = this.server;
     const shouldCleanRuntime = this.runtimeWritten;
+    this.stopHeartbeat();
+    for (const client of Array.from(this.eventClients)) {
+      try {
+        client.res.end();
+      } catch {
+        // Ignore SSE close errors
+      }
+    }
+    this.eventClients.clear();
+    this.pendingOpenByScope.clear();
+
     this.server = null;
     this.port = 0;
     this.origin = null;
@@ -355,6 +408,132 @@ export class LoopbackViewerBridge {
         'Content-Length': bodyBuf.byteLength,
       });
       res.end(bodyBuf);
+      return;
+    }
+
+    if (pathname === '/api/events') {
+      if (method !== 'GET') {
+        res.setHeader('Allow', 'GET');
+        sendText(res, 405, 'Method Not Allowed');
+        return;
+      }
+      if (!this.isAllowedOrigin(req)) {
+        sendText(res, 403, 'Forbidden origin');
+        return;
+      }
+      const queryToken = parsedUrl.searchParams.get('dv_token') ?? parsedUrl.searchParams.get('token');
+      if (!constantTimeTokenEquals(queryToken || headerToken, this.token)) {
+        sendText(res, 403, 'Forbidden');
+        return;
+      }
+      const scope = (parsedUrl.searchParams.get('dv_scope') ?? '').trim();
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-store, no-transform',
+        Connection: 'keep-alive',
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+      });
+      res.flushHeaders?.();
+      res.write(': connected\n\n');
+
+      const client = { res, scope };
+      this.eventClients.add(client);
+      this.ensureHeartbeat();
+      const cleanup = () => {
+        this.eventClients.delete(client);
+        if (this.eventClients.size === 0) {
+          this.stopHeartbeat();
+        }
+      };
+      req.once('close', cleanup);
+      res.once('close', cleanup);
+
+      this.pruneExpiredPendingOpens();
+      if (scope) {
+        const pending = this.pendingOpenByScope.get(scope);
+        if (pending) {
+          this.pendingOpenByScope.delete(scope);
+          if (pending.expiresAt > Date.now()) {
+            try {
+              res.write(`event: dv-open\ndata: ${JSON.stringify(pending.payload)}\n\n`);
+            } catch {
+              cleanup();
+            }
+          }
+        }
+      }
+      return;
+    }
+
+    if (pathname === '/api/open') {
+      if (method !== 'POST') {
+        res.setHeader('Allow', 'POST');
+        sendText(res, 405, 'Method Not Allowed');
+        return;
+      }
+      if (!this.isAllowedOrigin(req)) {
+        sendText(res, 403, 'Forbidden origin');
+        return;
+      }
+      if (!constantTimeTokenEquals(headerToken, this.token)) {
+        sendText(res, 403, 'Forbidden');
+        return;
+      }
+
+      const parsed = await this.readJsonBody(req);
+      if (!parsed.ok) {
+        sendJson(res, parsed.status, { ok: false, isError: true, errorText: parsed.message });
+        return;
+      }
+
+      const rawPath = parsed.value.path;
+      if (typeof rawPath !== 'string' || !rawPath.trim()) {
+        sendJson(res, 400, { ok: false, isError: true, errorText: 'Missing path' });
+        return;
+      }
+
+      const payload: Record<string, unknown> = { path: rawPath.trim() };
+      if (typeof parsed.value.page === 'number' && Number.isFinite(parsed.value.page) && parsed.value.page >= 1) {
+        payload.page = Math.floor(parsed.value.page);
+      }
+      if (typeof parsed.value.sheet === 'string' && parsed.value.sheet.trim()) {
+        payload.sheet = parsed.value.sheet.trim();
+      }
+      if (parsed.value.theme === 'light' || parsed.value.theme === 'dark') {
+        payload.theme = parsed.value.theme;
+      }
+
+      const scope = typeof parsed.value.scope === 'string' ? parsed.value.scope.trim() : '';
+      const frame = `event: dv-open\ndata: ${JSON.stringify(payload)}\n\n`;
+      let deliveredCount = 0;
+
+      for (const client of Array.from(this.eventClients)) {
+        if (client.res.writableEnded || client.res.destroyed) {
+          this.eventClients.delete(client);
+          continue;
+        }
+        if (scope && client.scope && client.scope !== scope) {
+          continue;
+        }
+        try {
+          client.res.write(frame);
+          deliveredCount += 1;
+        } catch {
+          this.eventClients.delete(client);
+        }
+      }
+
+      this.pruneExpiredPendingOpens();
+      if (deliveredCount === 0 && scope) {
+        this.pendingOpenByScope.set(scope, { payload, expiresAt: Date.now() + 5000 });
+      }
+
+      sendJson(res, 200, {
+        ok: true,
+        delivered: deliveredCount > 0,
+        clients: deliveredCount,
+      });
       return;
     }
 

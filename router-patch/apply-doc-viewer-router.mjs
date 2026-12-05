@@ -127,25 +127,65 @@ if (ifNeeded && isAsarUpToDate()) {
   process.exit(0);
 }
 
-const lockPath = path.join(os.tmpdir(), 'agy-doc-viewer-router.lock');
-if (fs.existsSync(lockPath)) {
+const sharedLockPath = path.join(os.tmpdir(), 'agy-asar-patch.lock');
+const legacyLockPaths = [
+  path.join(os.tmpdir(), 'agy-zh-patch.lock'),
+  path.join(os.tmpdir(), 'agy-doc-viewer-router.lock'),
+];
+let lockAcquired = false;
+const releaseLock = () => {
+  if (!lockAcquired) return;
+  lockAcquired = false;
+  try { fs.unlinkSync(sharedLockPath); } catch {}
+};
+
+function isActiveLockFile(p) {
   try {
-    const stat = fs.statSync(lockPath);
-    if (Date.now() - stat.mtimeMs < 120000) {
-      log('[提示] 检测到另一个 Doc Viewer 补丁进程正在执行，等待完成...');
-      for (let i = 0; i < 60 && fs.existsSync(lockPath); i++) {
-        sleepMs(500);
-      }
-      if (ifNeeded && isAsarUpToDate()) {
-        launchAntigravityApp();
-        process.exit(0);
+    if (!fs.existsSync(p)) return false;
+    const stat = fs.statSync(p);
+    if (Date.now() - stat.mtimeMs >= 120000) {
+      try { fs.unlinkSync(p); } catch {}
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function acquireSharedAsarLock() {
+  const deadline = Date.now() + 60000;
+  let logged = false;
+  while (true) {
+    const legacyBusy = legacyLockPaths.some((p) => isActiveLockFile(p));
+    if (!legacyBusy) {
+      try {
+        const fd = fs.openSync(sharedLockPath, 'wx');
+        try { fs.writeFileSync(fd, `${process.pid}\n`, 'utf8'); } finally { try { fs.closeSync(fd); } catch {} }
+        lockAcquired = true;
+        return true;
+      } catch (err) {
+        if (err && err.code !== 'EEXIST') return false;
+        isActiveLockFile(sharedLockPath);
       }
     }
-  } catch (e) {}
+    if (Date.now() >= deadline) break;
+    if (!logged) {
+      log('[提示] 检测到另一个 Antigravity 补丁进程正在执行，等待完成...');
+      logged = true;
+    }
+    sleepMs(250);
+  }
+  return false;
 }
-try { fs.writeFileSync(lockPath, String(process.pid), 'utf8'); } catch (e) {}
-const releaseLock = () => { try { fs.unlinkSync(lockPath); } catch (e) {} };
+
+acquireSharedAsarLock();
 process.on('exit', releaseLock);
+if (ifNeeded && isAsarUpToDate()) {
+  releaseLock();
+  launchAntigravityApp();
+  process.exit(0);
+}
 
 log('=== Doc Viewer 文档自动跳转路由补丁安装程序 (独立幂等版) ===');
 log('安装目录:', INSTALL_DIR);
@@ -206,6 +246,19 @@ try {
   const __agyDocViewerBridgeApi = __agyDvElectron && __agyDvElectron.ipcRenderer ? {
     getRuntime: () => __agyDvElectron.ipcRenderer.invoke('agy-doc-viewer:get-runtime'),
     resolvePath: (params) => __agyDvElectron.ipcRenderer.invoke('agy-doc-viewer:resolve-path', params),
+    logDiag: (entry) => __agyDvElectron.ipcRenderer.invoke('agy-doc-viewer:log-diag', entry),
+    openInViewer: (params) => __agyDvElectron.ipcRenderer.invoke('agy-doc-viewer:open-in-viewer', params),
+    getStartupPolicy: () => __agyDvElectron.ipcRenderer.invoke('agy-doc-viewer:get-startup-policy'),
+    onCleanStaleTab: (cb) => {
+      if (typeof cb !== 'function') return () => {};
+      const listener = (_ev, payload) => {
+        try { cb(payload); } catch {}
+      };
+      __agyDvElectron.ipcRenderer.on('agy-doc-viewer:clean-stale-tab', listener);
+      return () => {
+        try { __agyDvElectron.ipcRenderer.removeListener('agy-doc-viewer:clean-stale-tab', listener); } catch {}
+      };
+    },
   } : null;
   if (__agyDocViewerBridgeApi) {
     let __agyDvBridgeExposed = false;

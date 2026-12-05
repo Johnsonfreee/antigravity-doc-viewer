@@ -1,6 +1,7 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import * as pdfjsWorker from 'pdfjs-dist/build/pdf.worker.mjs';
 import type { ViewerMcpClient } from '../mcpClient';
+import { pickCurrentPdfPage } from './pdfPageTracker';
 
 (globalThis as unknown as { pdfjsWorker: unknown }).pdfjsWorker = pdfjsWorker;
 
@@ -188,6 +189,8 @@ export async function mountPdfViewer(opts: PdfMountOptions): Promise<PdfControll
   let renderedPages = new Map<number, number>(); // pageNum -> scale rendered
   let renderingSet = new Set<number>();
   let resizeTimer: number | undefined;
+  let scrollRaf = 0;
+  let programmaticScrollGuardUntil = 0;
   let lastObservedWidth = 0;
   let basePageWidth = 595;
   let basePageHeight = 842;
@@ -297,33 +300,41 @@ export async function mountPdfViewer(opts: PdfMountOptions): Promise<PdfControll
     observer = new IntersectionObserver(
       (entries) => {
         if (destroyed) return;
-        let topVisiblePage = currentPage;
-        let bestTop = Infinity;
-
         for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
           const p = Number((entry.target as HTMLElement).dataset.page);
-          if (entry.isIntersecting) {
-            void renderPage(p);
-            if (p > 1) void renderPage(p - 1);
-            if (p < totalPages) void renderPage(p + 1);
-            const rectTop = Math.abs(entry.boundingClientRect.top - scrollEl.getBoundingClientRect().top);
-            if (rectTop < bestTop) {
-              bestTop = rectTop;
-              topVisiblePage = p;
-            }
-          }
-        }
-        if (topVisiblePage !== currentPage && bestTop < Infinity) {
-          currentPage = topVisiblePage;
-          pageInput.value = String(currentPage);
-          opts.onPageChange?.(currentPage, totalPages);
+          void renderPage(p);
+          if (p > 1) void renderPage(p - 1);
+          if (p < totalPages) void renderPage(p + 1);
         }
       },
-      { root: scrollEl, rootMargin: '250px 0px', threshold: [0.05, 0.35] },
+      { root: scrollEl, rootMargin: '250px 0px', threshold: 0.01 },
     );
     for (const wrapper of pageWrappers) {
       observer.observe(wrapper);
     }
+  }
+
+  function syncCurrentPageFromScroll(): void {
+    if (destroyed || !pageWrappers.length) return;
+    if (performance.now() < programmaticScrollGuardUntil) return;
+    if (scrollRaf) return;
+    scrollRaf = window.requestAnimationFrame(() => {
+      scrollRaf = 0;
+      if (destroyed || !pageWrappers.length) return;
+      if (performance.now() < programmaticScrollGuardUntil) return;
+      const scrollRect = scrollEl.getBoundingClientRect();
+      const metrics = pageWrappers.map((wrapper, idx) => {
+        const r = wrapper.getBoundingClientRect();
+        return { page: idx + 1, top: r.top, bottom: r.bottom };
+      });
+      const nextPage = pickCurrentPdfPage(metrics, scrollRect.top, scrollRect.bottom, scrollEl.scrollTop);
+      if (nextPage !== currentPage) {
+        currentPage = nextPage;
+        pageInput.value = String(currentPage);
+        opts.onPageChange?.(currentPage, totalPages);
+      }
+    });
   }
 
   function goToPage(page: number): void {
@@ -331,10 +342,24 @@ export async function mountPdfViewer(opts: PdfMountOptions): Promise<PdfControll
     const clamped = Math.max(1, Math.min(totalPages, Math.floor(page)));
     currentPage = clamped;
     pageInput.value = String(clamped);
+    programmaticScrollGuardUntil = performance.now() + 180;
     const target = pageWrappers[clamped - 1];
+    if (clamped === 1) {
+      scrollEl.scrollTop = 0;
+    } else if (target) {
+      const scrollRect = scrollEl.getBoundingClientRect();
+      const targetRect = target.getBoundingClientRect();
+      if (scrollRect.height > 0) {
+        const paddingTop = parseFloat(getComputedStyle(scrollEl).paddingTop) || 0;
+        scrollEl.scrollTop = Math.max(0, scrollEl.scrollTop + (targetRect.top - scrollRect.top) - paddingTop);
+      } else {
+        target.scrollIntoView({ behavior: 'auto', block: 'start' });
+      }
+    }
     if (target) {
-      target.scrollIntoView({ behavior: 'auto', block: 'start' });
       void renderPage(clamped);
+      if (clamped > 1) void renderPage(clamped - 1);
+      if (clamped < totalPages) void renderPage(clamped + 1);
     }
     opts.onPageChange?.(currentPage, totalPages);
   }
@@ -463,6 +488,15 @@ export async function mountPdfViewer(opts: PdfMountOptions): Promise<PdfControll
     goToPage(searchHits[searchHitCursor]);
   });
 
+  const releaseProgrammaticScrollGuard = () => {
+    programmaticScrollGuardUntil = 0;
+  };
+  scrollEl.addEventListener('scroll', syncCurrentPageFromScroll, { passive: true });
+  scrollEl.addEventListener('wheel', releaseProgrammaticScrollGuard, { passive: true });
+  scrollEl.addEventListener('pointerdown', releaseProgrammaticScrollGuard, { passive: true });
+  scrollEl.addEventListener('touchstart', releaseProgrammaticScrollGuard, { passive: true });
+  scrollEl.addEventListener('keydown', releaseProgrammaticScrollGuard, { passive: true });
+
   const resizeObserver = new ResizeObserver(() => {
     if (fitMode !== 'width' || totalPages === 0 || destroyed) return;
     const w = scrollEl.clientWidth;
@@ -582,6 +616,10 @@ export async function mountPdfViewer(opts: PdfMountOptions): Promise<PdfControll
     destroy(): void {
       destroyed = true;
       window.clearTimeout(resizeTimer);
+      if (scrollRaf) {
+        window.cancelAnimationFrame(scrollRaf);
+        scrollRaf = 0;
+      }
       abort.abort();
       observer?.disconnect();
       resizeObserver.disconnect();

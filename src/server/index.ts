@@ -167,6 +167,12 @@ const pptxEditSchema = {
     .optional(),
 };
 
+function isMissingFileError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  const code = (err as { code?: unknown } | null)?.code;
+  return code === 'ENOENT' || code === 'ENOTDIR' || msg.includes('ENOENT') || msg.includes('Path is not a file');
+}
+
 async function main() {
   const bridgeOnly = hasCliFlag('--bridge-only');
   const distDir = getRuntimeDistDir();
@@ -268,7 +274,8 @@ async function main() {
     },
     async (args) => {
       try {
-        const state = await store.load();
+        const initialPrune = await store.pruneMissingRecentFiles();
+        const state = initialPrune.state;
         const fallbackRoot = getDefaultRootDir();
         const resolvedRoot = args.rootDir
           ? resolveInputPath(args.rootDir, fallbackRoot)
@@ -276,30 +283,34 @@ async function main() {
 
         let fileMeta = null;
         let worktree = null;
+        let updatedState = state;
+        const removedScopePathsSet = new Set(initialPrune.removedScopePaths);
         if (args.path) {
           const candidatePath = resolveInputPath(args.path, resolvedRoot);
           fileMeta = await getFileMeta(candidatePath);
           await store.recordOpened(
             { path: fileMeta.path, name: fileMeta.name, kind: fileMeta.kind },
-            {
-              ...(args.page ? { page: args.page } : {}),
-              ...(args.sheet ? { sheet: args.sheet } : {}),
-            },
+            args.sheet ? { sheet: args.sheet } : undefined,
           );
           const wt = await worktrees.getStatus(fileMeta.path);
           worktree = wt.items[0] ?? null;
+          const afterPrune = await store.pruneMissingRecentFiles();
+          updatedState = afterPrune.state;
+          for (const p of afterPrune.removedScopePaths) {
+            removedScopePathsSet.add(p);
+          }
         }
 
-        const updatedState = await store.load();
         const payload = {
           file: fileMeta,
           worktree,
           rootDir: fileMeta ? fileMeta.dir : resolvedRoot,
-          initialPage: args.page ?? (fileMeta ? updatedState.filePrefs[fileMeta.path]?.page : undefined) ?? 1,
+          initialPage: args.page ?? 1,
           initialSheet: args.sheet ?? (fileMeta ? updatedState.filePrefs[fileMeta.path]?.sheet : undefined),
           initialQuery: args.query ?? '',
           quickRoots: getQuickRoots(),
           state: updatedState,
+          removedScopePaths: Array.from(removedScopePathsSet),
         };
 
         const summary = fileMeta
@@ -307,6 +318,23 @@ async function main() {
           : `Opened Doc & PDF Viewer browser rooted at ${payload.rootDir}.`;
         return okResult(payload, summary);
       } catch (err) {
+        if (args.path && isMissingFileError(err)) {
+          let targetPath = args.path;
+          try {
+            const curState = await store.load();
+            const fallback = args.rootDir
+              ? resolveInputPath(args.rootDir, getDefaultRootDir())
+              : curState.lastRootDir || getDefaultRootDir();
+            targetPath = resolveInputPath(args.path, fallback);
+          } catch {
+            targetPath = args.path;
+          }
+          await store.removeRecentFile(targetPath).catch(() => {});
+          if (targetPath !== args.path) {
+            await store.removeRecentFile(args.path).catch(() => {});
+          }
+          return errorResult(`对应文件已被删除或者移动至其他目录：${targetPath}`);
+        }
         return errorResult(err instanceof Error ? err.message : String(err));
       }
     },
@@ -676,7 +704,21 @@ async function main() {
           state,
         });
       } catch (err) {
-        return errorResult(err instanceof Error ? err.message : String(err));
+        if (isMissingFileError(err)) {
+          let targetPath = rawPath;
+          try {
+            targetPath = resolveInputPath(rawPath);
+          } catch {
+            targetPath = rawPath;
+          }
+          await store.removeRecentFile(targetPath).catch(() => {});
+          if (targetPath !== rawPath) {
+            await store.removeRecentFile(rawPath).catch(() => {});
+          }
+          return errorResult(`对应文件已被删除或者移动至其他目录：${targetPath}`);
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        return errorResult(msg);
       }
     },
   );
@@ -1050,13 +1092,46 @@ async function main() {
   registerBridgeAppTool(
     'app_get_state',
     {
-      description: 'Load persisted recent files, bookmarks, and per-file viewer preferences.',
+      description: 'Load persisted recent files (auto-pruning deleted/moved files), bookmarks, and per-file viewer preferences.',
       inputSchema: {},
       _meta: appOnlyMeta,
     },
     async () => {
       try {
-        return okResult({ state: await store.load() });
+        const { state, removedPaths, removedScopePaths } = await store.pruneMissingRecentFiles();
+        return okResult({ state, removedPaths, removedScopePaths });
+      } catch (err) {
+        return errorResult(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  registerBridgeAppTool(
+    'app_manage_recent_files',
+    {
+      description: 'Remove, clear, or prune missing/moved entries from recent files history.',
+      inputSchema: {
+        action: z.enum(['remove', 'clear', 'prune']),
+        path: z.string().optional(),
+      },
+      _meta: appOnlyMeta,
+    },
+    async ({ action, path: rawPath }) => {
+      try {
+        if (action === 'prune') {
+          const { state, removedPaths } = await store.pruneMissingRecentFiles();
+          return okResult({ state, removedPaths });
+        }
+        if (action === 'clear') {
+          const state = await store.clearRecentFiles();
+          return okResult({ state, removedPaths: [] });
+        }
+        if (!rawPath || !rawPath.trim()) {
+          return errorResult('path is required for action="remove"');
+        }
+        const resolved = resolveInputPath(rawPath);
+        const state = await store.removeRecentFile(resolved);
+        return okResult({ state, removedPaths: [resolved] });
       } catch (err) {
         return errorResult(err instanceof Error ? err.message : String(err));
       }
@@ -1069,6 +1144,16 @@ async function main() {
       description: 'Persist recent files, bookmarks, root directory, or per-file preferences.',
       inputSchema: {
         lastRootDir: z.string().optional(),
+        recentFiles: z
+          .array(
+            z.object({
+              path: z.string(),
+              name: z.string(),
+              kind: z.string(),
+              lastOpenedAt: z.number(),
+            }),
+          )
+          .optional(),
         bookmarks: z
           .array(
             z.object({
@@ -1088,6 +1173,27 @@ async function main() {
               fitMode: z.enum(['width', 'custom']).optional(),
               sheet: z.string().optional(),
               scrollY: z.number().optional(),
+            }),
+          )
+          .optional(),
+        settings: z
+          .object({
+            restartBehavior: z.enum(['restore', 'clean']),
+          })
+          .optional(),
+        openTabsByScope: z
+          .record(
+            z.string(),
+            z.object({
+              tabs: z.array(
+                z.object({
+                  path: z.string(),
+                  mode: z.enum(['print', 'edit', 'compare']).optional(),
+                  sheet: z.string().optional(),
+                }),
+              ),
+              activePath: z.string().optional(),
+              updatedAt: z.number(),
             }),
           )
           .optional(),

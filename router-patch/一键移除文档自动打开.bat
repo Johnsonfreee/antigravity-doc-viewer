@@ -27,6 +27,9 @@ echo [完成] 后台进程已完全清理。
 
 :NEXT_STEP
 echo.
+echo 正在关闭 Doc Viewer 自动运行启动项...
+node "%~dp0setup-autostart.mjs" disable >nul 2>&1
+
 echo 正在精确移除 Doc Viewer 独立文档路由补丁...
 node "%~dp0revert-doc-viewer-router.mjs" %*
 
@@ -40,8 +43,8 @@ goto END
 
 :SUCCESS
 echo ====================================================
-echo [成功] 已精确移除 Doc Viewer 文档自动跳转补丁！
-echo 若您此前安装了汉化补丁，汉化内容已完整保留。
+echo [成功] 已关闭自动运行并精确移除 Doc Viewer 文档自动跳转补丁！
+echo 若您此前安装了汉化补丁，汉化内容与自动汉化均已完整保留。
 echo 现在您可以重新打开 Antigravity 桌面端。
 echo ====================================================
 
