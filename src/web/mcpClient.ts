@@ -2,7 +2,6 @@ import {
   App,
   applyDocumentTheme,
   applyHostStyleVariables,
-  type McpUiHostCapabilities,
   type McpUiHostContext,
 } from '@modelcontextprotocol/ext-apps';
 import { z } from 'zod/v4';
@@ -47,7 +46,23 @@ function detectLoopbackBridge(): LoopbackBridgeConfig | null {
   return { origin, token, scope, restored, initialPath, initialPage, initialSheet, initialTheme };
 }
 
-const MAX_CONCURRENT_CALLS = 3;
+const MAX_CONCURRENT_CALLS = 6;
+
+export function base64ToUint8Array(base64: string): Uint8Array {
+  const bin = atob(base64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return bytes;
+}
+
+export interface ReadBinaryFileOptions {
+  useDraft?: boolean;
+  totalBytes?: number;
+  onProgress?: (loaded: number, total: number) => void;
+  signal?: AbortSignal;
+}
 
 export class ViewerMcpClient {
   private readonly app = new App({ name: 'DocViewer', version: '1.0.0' }, {}, { autoResize: false });
@@ -277,11 +292,6 @@ export class ViewerMcpClient {
     }
   }
 
-  getCapabilities(): McpUiHostCapabilities | undefined {
-    if (this.bridge) return undefined;
-    return this.app.getHostCapabilities();
-  }
-
   canMessage(): boolean {
     if (this.bridge) return false;
     return Boolean(this.connected && this.app.getHostCapabilities()?.message);
@@ -361,6 +371,170 @@ export class ViewerMcpClient {
     } finally {
       this.releaseSlot();
     }
+  }
+
+  async readBinaryFile(
+    filePath: string,
+    opts: ReadBinaryFileOptions = {},
+  ): Promise<{ bytes: Uint8Array; isDraft: boolean }> {
+    const useDraft = opts.useDraft ?? true;
+    const signal = opts.signal;
+    if (signal?.aborted) {
+      throw new Error('Cancelled');
+    }
+
+    if (this.bridge) {
+      let resp: Response;
+      try {
+        resp = await fetch(
+          `${this.bridge.origin}/api/file?path=${encodeURIComponent(filePath)}&useDraft=${useDraft ? '1' : '0'}`,
+          {
+            method: 'GET',
+            headers: { 'x-doc-viewer-token': this.bridge.token },
+            cache: 'no-store',
+            signal,
+          },
+        );
+      } catch (err) {
+        if (!signal?.aborted) {
+          this.scheduleBridgeRecoveryReload();
+        }
+        throw err;
+      }
+
+      if (resp.ok) {
+        const bytes = new Uint8Array(await resp.arrayBuffer());
+        const isDraft = resp.headers.get('x-doc-viewer-draft') === '1';
+        opts.onProgress?.(bytes.byteLength, opts.totalBytes || bytes.byteLength);
+        return { bytes, isDraft };
+      }
+
+      if (resp.status === 401 || resp.status === 403) {
+        this.scheduleBridgeRecoveryReload();
+        throw new Error(`HTTP ${resp.status} reading ${filePath}`);
+      }
+
+      const contentType = resp.headers.get('content-type') || '';
+      const canFallback =
+        (resp.status === 404 || resp.status === 405) && contentType.includes('text/plain');
+      if (!canFallback) {
+        let errorText = `HTTP ${resp.status} reading ${filePath}`;
+        if (contentType.includes('application/json')) {
+          try {
+            const data = (await resp.json()) as { errorText?: string };
+            if (data.errorText) errorText = data.errorText;
+          } catch {
+            // Keep default HTTP error text
+          }
+        }
+        throw new Error(errorText);
+      }
+    }
+
+    const chunkSize = 384 * 1024;
+    type ChunkRes = {
+      base64: string;
+      offset: number;
+      bytesRead: number;
+      totalSize: number;
+      eof: boolean;
+      isDraft?: boolean;
+    };
+
+    const first = await this.callTool<ChunkRes>('app_read_file_chunk', {
+      path: filePath,
+      offset: 0,
+      length: chunkSize,
+      useDraft,
+    });
+    if (signal?.aborted) {
+      throw new Error('Cancelled');
+    }
+
+    let isDraft = Boolean(first.isDraft);
+    const totalSize = first.totalSize || opts.totalBytes || 0;
+    const firstBytes = first.bytesRead > 0 ? base64ToUint8Array(first.base64) : new Uint8Array(0);
+    let loaded = firstBytes.byteLength;
+    opts.onProgress?.(loaded, totalSize);
+
+    if (first.eof || first.bytesRead === 0 || (totalSize > 0 && loaded >= totalSize)) {
+      return { bytes: firstBytes, isDraft };
+    }
+
+    if (totalSize > loaded) {
+      const offsets: number[] = [];
+      for (let off = loaded; off < totalSize; off += chunkSize) {
+        offsets.push(off);
+      }
+      const fetched: Array<Uint8Array | null> = new Array(offsets.length).fill(null);
+      let cursor = 0;
+      const concurrency = Math.min(4, offsets.length);
+      const workers = Array.from({ length: concurrency }, async () => {
+        while (true) {
+          if (signal?.aborted) {
+            throw new Error('Cancelled');
+          }
+          const idx = cursor++;
+          if (idx >= offsets.length) break;
+          const chunk = await this.callTool<ChunkRes>('app_read_file_chunk', {
+            path: filePath,
+            offset: offsets[idx],
+            length: chunkSize,
+            useDraft,
+          });
+          if (chunk.isDraft) isDraft = true;
+          const part = chunk.bytesRead > 0 ? base64ToUint8Array(chunk.base64) : new Uint8Array(0);
+          fetched[idx] = part;
+          loaded += part.byteLength;
+          opts.onProgress?.(loaded, totalSize);
+        }
+      });
+      await Promise.all(workers);
+
+      let actualTotal = firstBytes.byteLength;
+      for (const p of fetched) {
+        if (p) actualTotal += p.byteLength;
+      }
+      const combined = new Uint8Array(actualTotal);
+      combined.set(firstBytes, 0);
+      let pos = firstBytes.byteLength;
+      for (const p of fetched) {
+        if (p && p.byteLength > 0) {
+          combined.set(p, pos);
+          pos += p.byteLength;
+        }
+      }
+      return { bytes: combined, isDraft };
+    }
+
+    const parts: Uint8Array[] = [firstBytes];
+    let offset = loaded;
+    while (true) {
+      if (signal?.aborted) {
+        throw new Error('Cancelled');
+      }
+      const chunk = await this.callTool<ChunkRes>('app_read_file_chunk', {
+        path: filePath,
+        offset,
+        length: chunkSize,
+        useDraft,
+      });
+      if (chunk.isDraft) isDraft = true;
+      if (chunk.bytesRead > 0) {
+        const part = base64ToUint8Array(chunk.base64);
+        parts.push(part);
+        offset += chunk.bytesRead;
+        opts.onProgress?.(offset, chunk.totalSize || totalSize);
+      }
+      if (chunk.eof || chunk.bytesRead === 0) break;
+    }
+    const combined = new Uint8Array(offset);
+    let pos = 0;
+    for (const p of parts) {
+      combined.set(p, pos);
+      pos += p.byteLength;
+    }
+    return { bytes: combined, isDraft };
   }
 
   async attachContext(text: string): Promise<void> {

@@ -250,7 +250,16 @@ export function getDefaultRootDir(): string {
   return isPluginInstallDir(cwd) ? os.homedir() : cwd;
 }
 
+const QUICK_ROOTS_TTL_MS = 60_000;
+let quickRootsCache: { cwd: string; expiresAt: number; roots: Array<{ label: string; path: string }> } | null = null;
+
 export function getQuickRoots(): Array<{ label: string; path: string }> {
+  const cwd = process.cwd();
+  const now = Date.now();
+  if (quickRootsCache && quickRootsCache.cwd === cwd && quickRootsCache.expiresAt > now) {
+    return quickRootsCache.roots;
+  }
+
   const candidates: Array<{ label: string; path: string }> = [];
   const seen = new Set<string>();
 
@@ -265,7 +274,6 @@ export function getQuickRoots(): Array<{ label: string; path: string }> {
     }
   };
 
-  const cwd = process.cwd();
   if (!isPluginInstallDir(cwd)) {
     add('Current Workspace', cwd);
   }
@@ -286,6 +294,7 @@ export function getQuickRoots(): Array<{ label: string; path: string }> {
     add('/', '/');
   }
 
+  quickRootsCache = { cwd, expiresAt: now + QUICK_ROOTS_TTL_MS, roots: candidates };
   return candidates;
 }
 
@@ -297,25 +306,35 @@ export async function listDir(dirPath: string): Promise<{
   const resolved = resolveInputPath(dirPath);
   const dirents = await fs.readdir(resolved, { withFileTypes: true });
   const entries: FileEntry[] = [];
+  const filtered = dirents.filter((d) => d.name !== '.' && d.name !== '..');
+  const STAT_BATCH_SIZE = 16;
 
-  for (const dirent of dirents) {
-    if (dirent.name === '.' || dirent.name === '..') continue;
-    const fullPath = path.join(resolved, dirent.name);
-    try {
-      const stat = await fs.stat(fullPath);
-      const isDir = stat.isDirectory();
-      const ext = isDir ? '' : path.extname(dirent.name).toLowerCase();
-      entries.push({
-        name: dirent.name,
-        path: fullPath,
-        isDir,
-        size: isDir ? 0 : stat.size,
-        mtimeMs: stat.mtimeMs,
-        ext,
-        kind: isDir ? 'dir' : classifyFile(fullPath),
-      });
-    } catch {
-      // Skip inaccessible system entries gracefully
+  for (let i = 0; i < filtered.length; i += STAT_BATCH_SIZE) {
+    const batch = filtered.slice(i, i + STAT_BATCH_SIZE);
+    const results = await Promise.all(
+      batch.map(async (dirent): Promise<FileEntry | null> => {
+        const fullPath = path.join(resolved, dirent.name);
+        try {
+          const stat = await fs.stat(fullPath);
+          const isDir = stat.isDirectory();
+          const ext = isDir ? '' : path.extname(dirent.name).toLowerCase();
+          return {
+            name: dirent.name,
+            path: fullPath,
+            isDir,
+            size: isDir ? 0 : stat.size,
+            mtimeMs: stat.mtimeMs,
+            ext,
+            kind: isDir ? 'dir' : classifyFile(fullPath),
+          };
+        } catch {
+          // Skip inaccessible system entries gracefully
+          return null;
+        }
+      }),
+    );
+    for (const item of results) {
+      if (item) entries.push(item);
     }
   }
 
@@ -417,44 +436,6 @@ export async function getFileMeta(rawPath: string): Promise<FileMeta> {
     size: stat.size,
     mtimeMs: stat.mtimeMs,
   };
-}
-
-export async function readFileChunk(
-  rawPath: string,
-  offset = 0,
-  length = MAX_CHUNK_BYTES,
-): Promise<{
-  base64: string;
-  offset: number;
-  bytesRead: number;
-  totalSize: number;
-  eof: boolean;
-}> {
-  const resolved = resolveInputPath(rawPath);
-  const safeOffset = Math.max(0, Math.floor(offset));
-  const safeLength = Math.min(Math.max(1, Math.floor(length)), MAX_CHUNK_BYTES);
-
-  const handle = await fs.open(resolved, 'r');
-  try {
-    const stat = await handle.stat();
-    const totalSize = stat.size;
-    if (safeOffset >= totalSize) {
-      return { base64: '', offset: safeOffset, bytesRead: 0, totalSize, eof: true };
-    }
-    const toRead = Math.min(safeLength, totalSize - safeOffset);
-    const buffer = Buffer.allocUnsafe(toRead);
-    const { bytesRead } = await handle.read(buffer, 0, toRead, safeOffset);
-    const slice = bytesRead === toRead ? buffer : buffer.subarray(0, bytesRead);
-    return {
-      base64: slice.toString('base64'),
-      offset: safeOffset,
-      bytesRead,
-      totalSize,
-      eof: safeOffset + bytesRead >= totalSize,
-    };
-  } finally {
-    await handle.close();
-  }
 }
 
 export async function getPdfAsset(

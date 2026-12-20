@@ -25,7 +25,6 @@ import {
   searchDocuments,
 } from './files.js';
 import {
-  renderDocx,
   renderHtmlFile,
   renderMarkdown,
   renderSpreadsheet,
@@ -36,6 +35,7 @@ import {
   editPptxBuffer,
   editSpreadsheetBuffer,
   inspectDocxBuffer,
+  readPptxMediaAsset,
   renderPptxBuffer,
   WorktreeManager,
 } from './officeWorktree.js';
@@ -219,6 +219,17 @@ async function main() {
     }
   };
 
+  let cachedAppHtml: { mtimeMs: number; text: string } | null = null;
+  const readAppHtmlCached = async (): Promise<string> => {
+    const st = await fs.stat(appHtmlPath);
+    if (cachedAppHtml && cachedAppHtml.mtimeMs === st.mtimeMs) {
+      return cachedAppHtml.text;
+    }
+    const text = await fs.readFile(appHtmlPath, 'utf-8');
+    cachedAppHtml = { mtimeMs: st.mtimeMs, text };
+    return text;
+  };
+
   registerAppResource(
     server,
     'Doc & PDF Viewer UI',
@@ -232,7 +243,7 @@ async function main() {
       },
     },
     async () => {
-      const html = await fs.readFile(appHtmlPath, 'utf-8');
+      const html = await readAppHtmlCached();
       return {
         contents: [
           {
@@ -274,29 +285,40 @@ async function main() {
     },
     async (args) => {
       try {
-        const initialPrune = await store.pruneMissingRecentFiles();
-        const state = initialPrune.state;
         const fallbackRoot = getDefaultRootDir();
-        const resolvedRoot = args.rootDir
-          ? resolveInputPath(args.rootDir, fallbackRoot)
-          : state.lastRootDir || fallbackRoot;
-
         let fileMeta = null;
         let worktree = null;
-        let updatedState = state;
-        const removedScopePathsSet = new Set(initialPrune.removedScopePaths);
+        let resolvedRoot: string;
+        let updatedState;
+        const removedScopePathsSet = new Set<string>();
+
         if (args.path) {
+          const initialState = await store.load();
+          resolvedRoot = args.rootDir
+            ? resolveInputPath(args.rootDir, fallbackRoot)
+            : initialState.lastRootDir || fallbackRoot;
           const candidatePath = resolveInputPath(args.path, resolvedRoot);
           fileMeta = await getFileMeta(candidatePath);
           await store.recordOpened(
             { path: fileMeta.path, name: fileMeta.name, kind: fileMeta.kind },
             args.sheet ? { sheet: args.sheet } : undefined,
           );
-          const wt = await worktrees.getStatus(fileMeta.path);
+          const [wt, afterPrune] = await Promise.all([
+            worktrees.getStatus(fileMeta.path),
+            store.pruneMissingRecentFiles(),
+          ]);
           worktree = wt.items[0] ?? null;
-          const afterPrune = await store.pruneMissingRecentFiles();
           updatedState = afterPrune.state;
           for (const p of afterPrune.removedScopePaths) {
+            removedScopePathsSet.add(p);
+          }
+        } else {
+          const initialPrune = await store.pruneMissingRecentFiles();
+          updatedState = initialPrune.state;
+          resolvedRoot = args.rootDir
+            ? resolveInputPath(args.rootDir, fallbackRoot)
+            : updatedState.lastRootDir || fallbackRoot;
+          for (const p of initialPrune.removedScopePaths) {
             removedScopePathsSet.add(p);
           }
         }
@@ -424,7 +446,7 @@ async function main() {
           return okResult({ path: resolved, kind, hasDraft, ...sheet });
         }
         if (kind === 'slides') {
-          const pres = await renderPptxBuffer(buf);
+          const pres = await renderPptxBuffer(buf, { includeMedia: false });
           const compactSlides = pres.slides.map((s) => ({
             slideNumber: s.slideNumber,
             title: s.title,
@@ -435,7 +457,7 @@ async function main() {
         if (kind === 'legacy_ppt') {
           const legacyPpt = await renderLegacyPpt(resolved);
           if (legacyPpt.delegateKind === 'pptx') {
-            const pres = await renderPptxBuffer(buf);
+            const pres = await renderPptxBuffer(buf, { includeMedia: false });
             const compactSlides = pres.slides.map((s) => ({
               slideNumber: s.slideNumber,
               title: s.title,
@@ -533,7 +555,7 @@ async function main() {
           : existsSync(resolved)
             ? await fs.readFile(resolved)
             : null;
-        const nextBuf = editSpreadsheetBuffer(baseBuf, resolved, {
+        const nextBuf = await editSpreadsheetBuffer(baseBuf, resolved, {
           addSheets,
           renameSheets,
           setCells,
@@ -782,22 +804,6 @@ async function main() {
   );
 
   registerBridgeAppTool(
-    'app_render_docx',
-    {
-      description: 'Fallback HTML rendering of a Word (.docx) document.',
-      inputSchema: { path: z.string() },
-      _meta: appOnlyMeta,
-    },
-    async ({ path: rawPath }) => {
-      try {
-        return okResult(await renderDocx(rawPath));
-      } catch (err) {
-        return errorResult(err instanceof Error ? err.message : String(err));
-      }
-    },
-  );
-
-  registerBridgeAppTool(
     'app_inspect_docx',
     {
       description: 'Inspect structured paragraphs and tables of a .docx file for interactive editing.',
@@ -896,7 +902,7 @@ async function main() {
           : existsSync(resolved)
             ? await fs.readFile(resolved)
             : null;
-        const nextBuf = editSpreadsheetBuffer(baseBuf, resolved, {
+        const nextBuf = await editSpreadsheetBuffer(baseBuf, resolved, {
           addSheets,
           renameSheets,
           setCells,
@@ -928,6 +934,29 @@ async function main() {
         const hasDraft = useDraft && (await worktrees.hasActiveDraft(rawPath));
         const buf = await worktrees.readActiveBuffer(rawPath, useDraft);
         return okResult({ ...(await renderPptxBuffer(buf)), hasDraft });
+      } catch (err) {
+        return errorResult(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  registerBridgeAppTool(
+    'app_read_pptx_media',
+    {
+      description: 'Read a PPTX media asset (ppt/media/*) in base64 chunks.',
+      inputSchema: {
+        path: z.string(),
+        mediaPath: z.string(),
+        offset: z.number().int().min(0).optional(),
+        length: z.number().int().min(1).max(MAX_CHUNK_BYTES).optional(),
+        useDraft: z.boolean().optional(),
+      },
+      _meta: appOnlyMeta,
+    },
+    async ({ path: rawPath, mediaPath, offset = 0, length = MAX_CHUNK_BYTES, useDraft = true }) => {
+      try {
+        const buf = await worktrees.readActiveBuffer(rawPath, useDraft);
+        return okResult(await readPptxMediaAsset(buf, mediaPath, offset, length));
       } catch (err) {
         return errorResult(err instanceof Error ? err.message : String(err));
       }
@@ -1028,7 +1057,7 @@ async function main() {
             appendBlocks: [{ type: 'heading1', text: title || path.basename(resolved, '.docx') }],
           });
         } else if (kind === 'xlsx') {
-          buf = editSpreadsheetBuffer(null, resolved, {
+          buf = await editSpreadsheetBuffer(null, resolved, {
             setCells: [{ sheet: 'Sheet1', cell: 'A1', value: title || 'New Sheet' }],
           });
         } else {
@@ -1555,6 +1584,13 @@ async function main() {
     dataDir,
     appHtmlPath,
     previewOrigin,
+    readActiveFile: async (rawPath, useDraft) => {
+      const resolved = resolveInputPath(rawPath);
+      await getFileMeta(resolved);
+      const isDraft = useDraft && (await worktrees.hasActiveDraft(resolved));
+      const buffer = await worktrees.readActiveBuffer(resolved, useDraft);
+      return { buffer, isDraft };
+    },
     callTool: async (name, args) => {
       const handler = bridgeToolHandlers.get(name);
       if (!handler) {

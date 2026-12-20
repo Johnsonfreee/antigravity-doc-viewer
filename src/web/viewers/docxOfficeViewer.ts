@@ -1,6 +1,6 @@
 import { renderAsync } from 'docx-preview';
 import type { ViewerMcpClient } from '../mcpClient';
-import { base64ToUint8Array, type OutlineNode } from './pdfViewer';
+import type { OutlineNode } from './pdfViewer';
 import {
   applyWordFidelityStyles,
   preprocessDocxForWordFidelity,
@@ -39,36 +39,6 @@ function escapeHtml(s: string): string {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
-}
-
-async function loadDocxBytes(mcp: ViewerMcpClient, filePath: string): Promise<{ bytes: Uint8Array; isDraft: boolean }> {
-  const chunkSize = 384 * 1024;
-  const parts: Uint8Array[] = [];
-  let offset = 0;
-  let isDraft = false;
-
-  while (true) {
-    const chunk = await mcp.callTool<{
-      base64: string;
-      bytesRead: number;
-      eof: boolean;
-      isDraft?: boolean;
-    }>('app_read_file_chunk', { path: filePath, offset, length: chunkSize, useDraft: true });
-    if (chunk.isDraft) isDraft = true;
-    if (chunk.bytesRead > 0) {
-      parts.push(base64ToUint8Array(chunk.base64));
-      offset += chunk.bytesRead;
-    }
-    if (chunk.eof || chunk.bytesRead === 0) break;
-  }
-
-  const combined = new Uint8Array(offset);
-  let pos = 0;
-  for (const p of parts) {
-    combined.set(p, pos);
-    pos += p.byteLength;
-  }
-  return { bytes: combined, isDraft };
 }
 
 function clonePageShell(templateSection: HTMLElement, targetHeightPx: number): {
@@ -293,7 +263,7 @@ export async function mountDocxOfficeViewer(opts: DocxMountOptions): Promise<Doc
     if (opts.rawBuffer) {
       cachedBytes = new Uint8Array(opts.rawBuffer);
     } else if (filePath) {
-      const loaded = await loadDocxBytes(mcp, filePath);
+      const loaded = await mcp.readBinaryFile(filePath, { useDraft: true });
       cachedBytes = loaded.bytes;
       isDraft = loaded.isDraft;
     }
@@ -362,25 +332,33 @@ export async function mountDocxOfficeViewer(opts: DocxMountOptions): Promise<Doc
     // Build outline TOC from headings inside rendered A4 pages
     const outline: OutlineNode[] = [];
     const headings = host.querySelectorAll<HTMLElement>('h1, h2, h3, p');
+    const pendingIds: Array<{ el: HTMLElement; id: string }> = [];
     let headingSeq = 0;
     headings.forEach((el) => {
       const tag = el.tagName;
       const text = (el.textContent || '').trim();
       if (!text || text.length > 80) return;
       const isHeadingTag = tag === 'H1' || tag === 'H2' || tag === 'H3';
-      const isStyledHeading =
-        tag === 'P' &&
-        (el.className.toLowerCase().includes('heading') ||
-          el.className.toLowerCase().includes('title') ||
-          (parseFloat(getComputedStyle(el).fontSize) >= 18 && text.length <= 40));
+      let isStyledHeading = false;
+      if (!isHeadingTag && tag === 'P') {
+        const cls = el.className.toLowerCase();
+        if (cls.includes('heading') || cls.includes('title')) {
+          isStyledHeading = true;
+        } else if (text.length <= 40) {
+          isStyledHeading = parseFloat(getComputedStyle(el).fontSize) >= 18;
+        }
+      }
       if (isHeadingTag || isStyledHeading) {
         headingSeq += 1;
         const id = `docx-h-${headingSeq}`;
-        el.id = id;
+        pendingIds.push({ el, id });
         const level = tag === 'H1' ? 1 : tag === 'H2' ? 2 : tag === 'H3' ? 3 : 2;
         outline.push({ title: text, level, id });
       }
     });
+    for (const item of pendingIds) {
+      item.el.id = item.id;
+    }
     opts.onOutline?.(outline.slice(0, 120));
 
     applyScale(host, scrollEl, true);

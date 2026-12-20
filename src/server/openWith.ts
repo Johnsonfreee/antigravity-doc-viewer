@@ -28,8 +28,9 @@ interface CacheEntry {
   defaultApp: OpenWithApp | null;
 }
 
-const CACHE_TTL_MS = 5 * 60 * 1000;
+const CACHE_TTL_MS = 30 * 60 * 1000;
 const extCache = new Map<string, CacheEntry>();
+const inFlightByExt = new Map<string, Promise<OpenWithApp[]>>();
 const allowedExePaths = new Set<string>();
 
 function normalizeExeKey(exePath: string): string {
@@ -104,28 +105,13 @@ function Push-Candidate($exe, $isDef, $fallbackName, $tier) {
   $seenExe[$key] = $true
   $seenName[$nameKey] = $true
 
-  $iconDataUri = ''
-  try {
-    $ico = [System.Drawing.Icon]::ExtractAssociatedIcon($exe)
-    if ($ico) {
-      $bmp = New-Object System.Drawing.Bitmap(20, 20)
-      $g = [System.Drawing.Graphics]::FromImage($bmp)
-      $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-      $g.DrawIcon($ico, (New-Object System.Drawing.Rectangle(0, 0, 20, 20)))
-      $ms = New-Object System.IO.MemoryStream
-      $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
-      $iconDataUri = 'data:image/png;base64,' + [Convert]::ToBase64String($ms.ToArray())
-      $ms.Dispose(); $g.Dispose(); $bmp.Dispose(); $ico.Dispose()
-    }
-  } catch {}
-
   $candidates.Add([pscustomobject]@{
     id = $key
     name = $name
     exePath = $exe
     isDefault = [bool]$isDef
     tier = [int]$tier
-    iconDataUri = $iconDataUri
+    iconDataUri = ''
   })
 }
 
@@ -188,27 +174,44 @@ if ($ext) {
   }
 }
 
-$appKey = $HKCR.OpenSubKey('Applications')
-if ($appKey) {
-  foreach ($sk in $appKey.GetSubKeyNames()) {
-    if (-not $sk.EndsWith('.exe', 'OrdinalIgnoreCase')) { continue }
-    if (RegHas $HKCR "Applications\\$sk" 'NoOpenWith') { continue }
-    $cmd = RegVal $HKCR "Applications\\$sk\\shell\\open\\command" ''
-    $exe = Resolve-Cmd $cmd
-    if (-not $exe) { continue }
-    $tier = 3
-    $supKey = $HKCR.OpenSubKey("Applications\\$sk\\SupportedTypes")
-    if ($supKey) {
-      $vals = $supKey.GetValueNames()
-      $supKey.Dispose()
-      if ($ext -and ($vals -contains $ext -or $vals -contains '*')) { $tier = 2 } else { continue }
+if ($candidates.Count -lt 6) {
+  $appKey = $HKCR.OpenSubKey('Applications')
+  if ($appKey) {
+    foreach ($sk in $appKey.GetSubKeyNames()) {
+      if (-not $sk.EndsWith('.exe', 'OrdinalIgnoreCase')) { continue }
+      if (RegHas $HKCR "Applications\\$sk" 'NoOpenWith') { continue }
+      $cmd = RegVal $HKCR "Applications\\$sk\\shell\\open\\command" ''
+      $exe = Resolve-Cmd $cmd
+      if (-not $exe) { continue }
+      $tier = 3
+      $supKey = $HKCR.OpenSubKey("Applications\\$sk\\SupportedTypes")
+      if ($supKey) {
+        $vals = $supKey.GetValueNames()
+        $supKey.Dispose()
+        if ($ext -and ($vals -contains $ext -or $vals -contains '*')) { $tier = 2 } else { continue }
+      }
+      Push-Candidate $exe $false (RegVal $HKCR "Applications\\$sk" 'FriendlyAppName') $tier
     }
-    Push-Candidate $exe $false (RegVal $HKCR "Applications\\$sk" 'FriendlyAppName') $tier
+    $appKey.Dispose()
   }
-  $appKey.Dispose()
 }
 
-$sorted = @($candidates | Sort-Object @{Expression='isDefault';Descending=$true}, @{Expression='tier';Ascending=$true}, @{Expression='name';Ascending=$true} | Select-Object -First 18)
+$sorted = @($candidates | Sort-Object @{Expression='isDefault';Descending=$true}, @{Expression='tier';Ascending=$true}, @{Expression='name';Ascending=$true} | Select-Object -First 12)
+foreach ($item in $sorted) {
+  try {
+    $ico = [System.Drawing.Icon]::ExtractAssociatedIcon($item.exePath)
+    if ($ico) {
+      $bmp = New-Object System.Drawing.Bitmap(20, 20)
+      $g = [System.Drawing.Graphics]::FromImage($bmp)
+      $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+      $g.DrawIcon($ico, (New-Object System.Drawing.Rectangle(0, 0, 20, 20)))
+      $ms = New-Object System.IO.MemoryStream
+      $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+      $item.iconDataUri = 'data:image/png;base64,' + [Convert]::ToBase64String($ms.ToArray())
+      $ms.Dispose(); $g.Dispose(); $bmp.Dispose(); $ico.Dispose()
+    }
+  } catch {}
+}
 ConvertTo-Json -InputObject @{ apps = $sorted } -Compress -Depth 4
 `;
 }
@@ -269,11 +272,16 @@ export async function listOpenWithApps(rawPath: string): Promise<OpenWithResult>
 
   let apps: OpenWithApp[] = [];
   if (process.platform === 'win32') {
-    try {
-      apps = await discoverWin32Apps(ext);
-    } catch {
-      apps = [];
+    let pending = inFlightByExt.get(cacheKey);
+    if (!pending) {
+      pending = discoverWin32Apps(ext)
+        .catch(() => [])
+        .finally(() => {
+          inFlightByExt.delete(cacheKey);
+        });
+      inFlightByExt.set(cacheKey, pending);
     }
+    apps = await pending;
   }
 
   const defaultApp = apps.find((a) => a.isDefault) ?? apps[0] ?? null;

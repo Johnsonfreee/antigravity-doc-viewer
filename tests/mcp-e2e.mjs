@@ -5,6 +5,7 @@ import { existsSync } from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { gunzipSync } from 'node:zlib';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as esbuild from 'esbuild';
 import JSZip from 'jszip';
@@ -475,6 +476,411 @@ async function main() {
     assert.equal(pptRendered.structuredContent.slideCount, 2);
     assert.equal(pptRendered.structuredContent.slides[0].title, '人机交互实验总结');
 
+    // 9b. Rich OOXML PPTX: sldIdLst ordering, theme/master/layout inheritance, grpSp chOff/chExt, connectors, braces, AlternateContent, SmartArt, mediaMap & app_read_pptx_media
+    const richPptxPath = path.join(fixtureDir, 'docs', 'rich-deck.pptx');
+    {
+      const A_NS = 'http://schemas.openxmlformats.org/drawingml/2006/main';
+      const P_NS = 'http://schemas.openxmlformats.org/presentationml/2006/main';
+      const R_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+      const MC_NS = 'http://schemas.openxmlformats.org/markup-compatibility/2006';
+      const DGM_NS = 'http://schemas.openxmlformats.org/drawingml/2006/diagram';
+      const DSP_NS = 'http://schemas.microsoft.com/office/drawing/2008/diagram';
+
+      const rz = new JSZip();
+      rz.file(
+        '[Content_Types].xml',
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Default Extension="png" ContentType="image/png"/>
+  <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
+  <Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
+  <Override PartName="/ppt/slides/slide2.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
+</Types>`,
+      );
+      rz.folder('_rels').file(
+        '.rels',
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>
+</Relationships>`,
+      );
+      rz.folder('ppt').file(
+        'presentation.xml',
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:a="${A_NS}" xmlns:r="${R_NS}" xmlns:p="${P_NS}">
+  <p:sldIdLst>
+    <p:sldId id="257" r:id="rId2"/>
+    <p:sldId id="256" r:id="rId1"/>
+  </p:sldIdLst>
+  <p:sldSz cx="12192000" cy="6858000"/>
+</p:presentation>`,
+      );
+      rz.folder('ppt').folder('_rels').file(
+        'presentation.xml.rels',
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/>
+</Relationships>`,
+      );
+      rz.folder('ppt').folder('theme').file(
+        'theme1.xml',
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="${A_NS}" name="RichTheme">
+  <a:themeElements>
+    <a:clrScheme name="Rich">
+      <a:dk1><a:srgbClr val="1F2937"/></a:dk1>
+      <a:lt1><a:srgbClr val="FFFFFF"/></a:lt1>
+      <a:dk2><a:srgbClr val="334155"/></a:dk2>
+      <a:lt2><a:srgbClr val="F8FAFC"/></a:lt2>
+      <a:accent1><a:srgbClr val="4472C4"/></a:accent1>
+      <a:accent2><a:srgbClr val="ED7D31"/></a:accent2>
+      <a:accent3><a:srgbClr val="A5A5A5"/></a:accent3>
+      <a:accent4><a:srgbClr val="FFC000"/></a:accent4>
+      <a:accent5><a:srgbClr val="5B9BD5"/></a:accent5>
+      <a:accent6><a:srgbClr val="70AD47"/></a:accent6>
+      <a:hlink><a:srgbClr val="0563C1"/></a:hlink>
+      <a:folHlink><a:srgbClr val="954F72"/></a:folHlink>
+    </a:clrScheme>
+    <a:fontScheme name="RichFonts">
+      <a:majorFont><a:latin typeface="Calibri"/><a:ea typeface="Microsoft YaHei"/></a:majorFont>
+      <a:minorFont><a:latin typeface="Calibri"/><a:ea typeface="Microsoft YaHei"/></a:minorFont>
+    </a:fontScheme>
+    <a:fmtScheme name="RichFmt"><a:fillStyleLst/><a:lnStyleLst/><a:bgFillStyleLst/></a:fmtScheme>
+  </a:themeElements>
+</a:theme>`,
+      );
+      rz.folder('ppt').folder('slideMasters').file(
+        'slideMaster1.xml',
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:a="${A_NS}" xmlns:r="${R_NS}" xmlns:p="${P_NS}">
+  <p:cSld>
+    <p:bg><p:bgPr><a:solidFill><a:schemeClr val="bg2"/></a:solidFill></p:bgPr></p:bg>
+    <p:spTree>
+      <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+      <p:grpSpPr/>
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="2" name="Title Ph"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+        <p:spPr><a:xfrm><a:off x="609600" y="342900"/><a:ext cx="10972800" cy="914400"/></a:xfrm></p:spPr>
+        <p:txBody><a:bodyPr/><a:lstStyle/></p:txBody>
+      </p:sp>
+    </p:spTree>
+  </p:cSld>
+  <p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>
+  <p:txStyles>
+    <p:titleStyle><a:lvl1pPr algn="l"><a:defRPr sz="2800" b="1"><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></a:defRPr></a:lvl1pPr></p:titleStyle>
+    <p:bodyStyle><a:lvl1pPr><a:defRPr sz="1600"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill></a:defRPr></a:lvl1pPr></p:bodyStyle>
+    <p:otherStyle><a:lvl1pPr><a:defRPr sz="1400"/></a:lvl1pPr></p:otherStyle>
+  </p:txStyles>
+</p:sldMaster>`,
+      );
+      rz.folder('ppt').folder('slideMasters').folder('_rels').file(
+        'slideMaster1.xml.rels',
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/>
+</Relationships>`,
+      );
+      rz.folder('ppt').folder('slideLayouts').file(
+        'slideLayout1.xml',
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:a="${A_NS}" xmlns:r="${R_NS}" xmlns:p="${P_NS}">
+  <p:cSld>
+    <p:spTree>
+      <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+      <p:grpSpPr/>
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="2" name="Layout Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+        <p:spPr><a:xfrm><a:off x="731520" y="411480"/><a:ext cx="9753600" cy="822960"/></a:xfrm></p:spPr>
+        <p:txBody><a:bodyPr/><a:lstStyle/></p:txBody>
+      </p:sp>
+    </p:spTree>
+  </p:cSld>
+</p:sldLayout>`,
+      );
+      rz.folder('ppt').folder('slideLayouts').folder('_rels').file(
+        'slideLayout1.xml.rels',
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
+</Relationships>`,
+      );
+
+      // Slide 2 appears FIRST in sldIdLst -> slideNumber 1
+      rz.folder('ppt').folder('slides').file(
+        'slide2.xml',
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="${A_NS}" xmlns:r="${R_NS}" xmlns:p="${P_NS}" xmlns:mc="${MC_NS}">
+  <p:cSld>
+    <p:spTree>
+      <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+      <p:grpSpPr/>
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+        <p:spPr/>
+        <p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>首页：工程管理概念</a:t></a:r></a:p></p:txBody>
+      </p:sp>
+      <p:grpSp>
+        <p:nvGrpSpPr><p:cNvPr id="10" name="FlowGroup"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+        <p:grpSpPr>
+          <a:xfrm>
+            <a:off x="609600" y="1800000"/>
+            <a:ext cx="10972800" cy="1200000"/>
+            <a:chOff x="1000000" y="2000000"/>
+            <a:chExt cx="4000000" cy="1000000"/>
+          </a:xfrm>
+        </p:grpSpPr>
+        <p:sp>
+          <p:nvSpPr><p:cNvPr id="11" name="Step1"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+          <p:spPr>
+            <a:xfrm><a:off x="1000000" y="2100000"/><a:ext cx="900000" cy="800000"/></a:xfrm>
+            <a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 16667"/></a:avLst></a:prstGeom>
+            <a:solidFill><a:schemeClr val="accent1"><a:lumMod val="75000"/><a:lumOff val="25000"/></a:schemeClr></a:solidFill>
+          </p:spPr>
+          <p:txBody><a:bodyPr anchor="ctr"/><a:lstStyle/><a:p><a:pPr algn="ctr"/><a:r><a:rPr sz="1600" b="1"/><a:t>阶段1</a:t></a:r></a:p></p:txBody>
+        </p:sp>
+        <p:sp>
+          <p:nvSpPr><p:cNvPr id="12" name="Step2"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+          <p:spPr>
+            <a:xfrm><a:off x="2000000" y="2100000"/><a:ext cx="900000" cy="800000"/></a:xfrm>
+            <a:prstGeom prst="roundRect"/>
+            <a:solidFill><a:schemeClr val="accent1"/></a:solidFill>
+          </p:spPr>
+          <p:txBody><a:bodyPr anchor="ctr"/><a:lstStyle/><a:p><a:pPr algn="ctr"/><a:r><a:rPr sz="1600"/><a:t>阶段2</a:t></a:r></a:p></p:txBody>
+        </p:sp>
+        <p:grpSp>
+          <p:nvGrpSpPr><p:cNvPr id="13" name="NestedGroup"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+          <p:grpSpPr>
+            <a:xfrm>
+              <a:off x="3000000" y="2100000"/><a:ext cx="1950000" cy="800000"/>
+              <a:chOff x="0" y="0"/><a:chExt cx="2000000" cy="800000"/>
+            </a:xfrm>
+          </p:grpSpPr>
+          <p:sp>
+            <p:nvSpPr><p:cNvPr id="14" name="Step3"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+            <p:spPr>
+              <a:xfrm><a:off x="0" y="0"/><a:ext cx="900000" cy="800000"/></a:xfrm>
+              <a:prstGeom prst="roundRect"/>
+              <a:solidFill><a:schemeClr val="accent2"/></a:solidFill>
+            </p:spPr>
+            <p:txBody><a:bodyPr anchor="ctr"/><a:lstStyle/><a:p><a:pPr algn="ctr"/><a:r><a:rPr sz="1600"/><a:t>阶段3</a:t></a:r></a:p></p:txBody>
+          </p:sp>
+          <p:sp>
+            <p:nvSpPr><p:cNvPr id="15" name="Step4"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+            <p:spPr>
+              <a:xfrm><a:off x="1050000" y="0"/><a:ext cx="950000" cy="800000"/></a:xfrm>
+              <a:prstGeom prst="roundRect"/>
+              <a:solidFill><a:schemeClr val="accent6"/></a:solidFill>
+            </p:spPr>
+            <p:txBody><a:bodyPr anchor="ctr"/><a:lstStyle/><a:p><a:pPr algn="ctr"/><a:r><a:rPr sz="1600"/><a:t>阶段4</a:t></a:r></a:p></p:txBody>
+          </p:sp>
+        </p:grpSp>
+      </p:grpSp>
+      <p:cxnSp>
+        <p:nvCxnSpPr><p:cNvPr id="20" name="Arrow1"/><p:cNvCxnSpPr/><p:nvPr/></p:nvCxnSpPr>
+        <p:spPr>
+          <a:xfrm><a:off x="1200000" y="3300000"/><a:ext cx="6000000" cy="0"/></a:xfrm>
+          <a:prstGeom prst="straightConnector1"/>
+          <a:ln w="25400"><a:solidFill><a:schemeClr val="accent2"/></a:solidFill><a:tailEnd type="triangle"/></a:ln>
+        </p:spPr>
+      </p:cxnSp>
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="21" name="Brace1"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+        <p:spPr>
+          <a:xfrm><a:off x="1200000" y="3500000"/><a:ext cx="6000000" cy="400000"/></a:xfrm>
+          <a:prstGeom prst="downBrace"/>
+          <a:noFill/>
+          <a:ln w="19050"><a:solidFill><a:srgbClr val="0EA5E9"/></a:solidFill></a:ln>
+        </p:spPr>
+      </p:sp>
+      <mc:AlternateContent>
+        <mc:Choice Requires="p14">
+          <p:sp>
+            <p:nvSpPr><p:cNvPr id="30" name="AltBox"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+            <p:spPr><a:xfrm><a:off x="1200000" y="4200000"/><a:ext cx="5000000" cy="600000"/></a:xfrm></p:spPr>
+            <p:txBody><a:bodyPr><a:normAutofit fontScale="80000"/></a:bodyPr><a:lstStyle/><a:p><a:r><a:rPr sz="1600" b="1"><a:solidFill><a:srgbClr val="111827"/></a:solidFill></a:rPr><a:t>唯一分支文本</a:t></a:r><a:br/><a:r><a:rPr sz="1400"/><a:t>第二行</a:t></a:r></a:p></p:txBody>
+          </p:sp>
+        </mc:Choice>
+        <mc:Fallback>
+          <p:sp>
+            <p:nvSpPr><p:cNvPr id="31" name="AltFallback"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+            <p:spPr><a:xfrm><a:off x="1200000" y="4200000"/><a:ext cx="5000000" cy="600000"/></a:xfrm></p:spPr>
+            <p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>唯一分支文本</a:t></a:r></a:p></p:txBody>
+          </p:sp>
+        </mc:Fallback>
+      </mc:AlternateContent>
+      <p:pic>
+        <p:nvPicPr><p:cNvPr id="40" name="Icon1"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>
+        <p:blipFill><a:blip r:embed="rIdIcon"/></p:blipFill>
+        <p:spPr><a:xfrm><a:off x="9000000" y="4200000"/><a:ext cx="600000" cy="600000"/></a:xfrm></p:spPr>
+      </p:pic>
+    </p:spTree>
+  </p:cSld>
+</p:sld>`,
+      );
+      rz.folder('ppt').folder('slides').folder('_rels').file(
+        'slide2.xml.rels',
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdLay" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+  <Relationship Id="rIdIcon" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/icon.png"/>
+</Relationships>`,
+      );
+
+      // Slide 1 appears SECOND in sldIdLst -> slideNumber 2 (SmartArt, Table, repeated icon.png, large.png)
+      rz.folder('ppt').folder('slides').file(
+        'slide1.xml',
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="${A_NS}" xmlns:r="${R_NS}" xmlns:p="${P_NS}" xmlns:dgm="${DGM_NS}">
+  <p:cSld>
+    <p:spTree>
+      <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+      <p:grpSpPr/>
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+        <p:spPr/>
+        <p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>第二页：SmartArt 与表格</a:t></a:r></a:p></p:txBody>
+      </p:sp>
+      <p:graphicFrame>
+        <p:nvGraphicFramePr><p:cNvPr id="50" name="Diagram 1"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>
+        <p:xfrm><a:off x="1219200" y="1500000"/><a:ext cx="6096000" cy="2400000"/></p:xfrm>
+        <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram"><dgm:relIds r:dm="rIdDm"/></a:graphicData></a:graphic>
+      </p:graphicFrame>
+      <p:graphicFrame>
+        <p:nvGraphicFramePr><p:cNvPr id="51" name="Table 1"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>
+        <p:xfrm><a:off x="1219200" y="4200000"/><a:ext cx="6096000" cy="1400000"/></p:xfrm>
+        <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table">
+          <a:tbl>
+            <a:tblGrid><a:gridCol w="3048000"/><a:gridCol w="3048000"/></a:tblGrid>
+            <a:tr h="500000"><a:tc gridSpan="2"><a:txBody><a:bodyPr/><a:p><a:r><a:t>合并表头</a:t></a:r></a:p></a:txBody></a:tc><a:tc hMerge="1"><a:txBody><a:bodyPr/><a:p/></a:txBody></a:tc></a:tr>
+            <a:tr h="500000"><a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>A1</a:t></a:r></a:p></a:txBody></a:tc><a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>B1</a:t></a:r></a:p></a:txBody></a:tc></a:tr>
+          </a:tbl>
+        </a:graphicData></a:graphic>
+      </p:graphicFrame>
+      <p:pic>
+        <p:nvPicPr><p:cNvPr id="60" name="IconAgain"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>
+        <p:blipFill><a:blip r:embed="rIdIcon"/></p:blipFill>
+        <p:spPr><a:xfrm><a:off x="8000000" y="1500000"/><a:ext cx="500000" cy="500000"/></a:xfrm></p:spPr>
+      </p:pic>
+      <p:pic>
+        <p:nvPicPr><p:cNvPr id="61" name="LargeImg"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>
+        <p:blipFill><a:blip r:embed="rIdLarge"/></p:blipFill>
+        <p:spPr><a:xfrm><a:off x="8000000" y="2500000"/><a:ext cx="2000000" cy="1500000"/></a:xfrm></p:spPr>
+      </p:pic>
+    </p:spTree>
+  </p:cSld>
+</p:sld>`,
+      );
+      rz.folder('ppt').folder('slides').folder('_rels').file(
+        'slide1.xml.rels',
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdLay" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+  <Relationship Id="rIdDm" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/diagramData" Target="../diagrams/data1.xml"/>
+  <Relationship Id="rIdDraw" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/diagramDrawing" Target="../diagrams/drawing1.xml"/>
+  <Relationship Id="rIdIcon" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/icon.png"/>
+  <Relationship Id="rIdLarge" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/large.png"/>
+</Relationships>`,
+      );
+      rz.folder('ppt').folder('diagrams').file(
+        'data1.xml',
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<dgm:dataModel xmlns:dgm="${DGM_NS}" xmlns:dsp="${DSP_NS}">
+  <dgm:ptLst/><dgm:extLst><a:ext xmlns:a="${A_NS}" uri="x"><dsp:dataModelExt relId="rIdDraw"/></a:ext></dgm:extLst>
+</dgm:dataModel>`,
+      );
+      rz.folder('ppt').folder('diagrams').file(
+        'drawing1.xml',
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<dsp:drawing xmlns:dsp="${DSP_NS}" xmlns:a="${A_NS}">
+  <dsp:spTree>
+    <dsp:nvGrpSpPr><dsp:cNvPr id="0" name=""/><dsp:cNvGrpSpPr/><dsp:nvPr/></dsp:nvGrpSpPr>
+    <dsp:grpSpPr/>
+    <dsp:sp modelId="{1}">
+      <dsp:nvSpPr><dsp:cNvPr id="1" name="SmartArtNode"/><dsp:cNvSpPr/><dsp:nvPr/></dsp:nvSpPr>
+      <dsp:spPr>
+        <a:xfrm><a:off x="0" y="0"/><a:ext cx="2800000" cy="2400000"/></a:xfrm>
+        <a:prstGeom prst="roundRect"/>
+        <a:solidFill><a:schemeClr val="accent1"/></a:solidFill>
+      </dsp:spPr>
+      <dsp:txBody><a:bodyPr anchor="ctr"/><a:lstStyle/><a:p><a:r><a:t>SmartArt节点A</a:t></a:r></a:p></dsp:txBody>
+    </dsp:sp>
+  </dsp:spTree>
+</dsp:drawing>`,
+      );
+      const smallPng = Buffer.from(ONE_BY_ONE_PNG_BASE64, 'base64');
+      const largePng = Buffer.concat([smallPng, Buffer.alloc(280 * 1024, 0)]);
+      rz.folder('ppt').folder('media').file('icon.png', smallPng);
+      rz.folder('ppt').folder('media').file('large.png', largePng);
+
+      await fs.writeFile(richPptxPath, await rz.generateAsync({ type: 'nodebuffer' }));
+    }
+
+    const richPptRendered = await client.callTool({
+      name: 'app_render_pptx',
+      arguments: { path: richPptxPath },
+    });
+    const richDeck = richPptRendered.structuredContent;
+    assert.equal(richDeck.slideCount, 2);
+    const s1 = richDeck.slides[0];
+    const s2 = richDeck.slides[1];
+    assert.equal(s1.title, '首页：工程管理概念', 'Must obey sldIdLst slide order');
+    assert.equal(s2.title, '第二页：SmartArt 与表格');
+    assert.equal(s1.backgroundCss, '#f8fafc', 'Must inherit master backgroundCss');
+
+    // Title inherits layout xfrm (731520 / 12192000 = 6%) and master titleStyle color
+    const titleShape = s1.shapes.find((sh) => sh.paragraphs?.[0]?.text === '首页：工程管理概念');
+    assert.ok(titleShape && Math.abs(titleShape.leftPct - 6) < 0.1, 'Title must inherit layout leftPct=6%');
+    assert.equal(titleShape.paragraphs[0].colorHex, '#4472c4');
+
+    // Grouped flowchart boxes must have strictly increasing non-overlapping leftPct
+    const stageShapes = ['阶段1', '阶段2', '阶段3', '阶段4'].map((label) =>
+      s1.shapes.find((sh) => sh.paragraphs?.[0]?.text === label),
+    );
+    assert.ok(stageShapes.every(Boolean), 'All 4 grouped flowchart shapes must be rendered');
+    for (let idx = 0; idx < 3; idx++) {
+      assert.ok(
+        stageShapes[idx].leftPct + stageShapes[idx].widthPct <= stageShapes[idx + 1].leftPct + 0.1,
+        `Grouped stage ${idx + 1} must not overlap stage ${idx + 2}`,
+      );
+    }
+    assert.ok(stageShapes[0].fillCss && stageShapes[1].fillCss === '#4472c4');
+
+    // Zero-height arrow connector & graphic-only brace must be preserved
+    const arrowShape = s1.shapes.find((sh) => sh.kind === 'connector');
+    assert.ok(arrowShape, 'Connector shape must be emitted');
+    assert.equal(arrowShape.tailEnd, 'triangle');
+    assert.equal(arrowShape.heightPct, 0, 'Horizontal connector cy=0 must keep heightPct=0');
+    const braceShape = s1.shapes.find((sh) => sh.prstGeom === 'downBrace');
+    assert.ok(braceShape && braceShape.strokeColor === '#0ea5e9', 'Graphic-only brace shape must be preserved');
+
+    // AlternateContent must not duplicate text; multi-run + autofit preserved
+    const altMatches = s1.shapes.filter((sh) => sh.plainText?.includes('唯一分支文本') || sh.paragraphs?.some((p) => p.text.includes('唯一分支文本')));
+    assert.equal(altMatches.length, 1, 'AlternateContent must render only one branch');
+    assert.equal(altMatches[0].fontScale, 0.8);
+    assert.ok(altMatches[0].paragraphs[0].runs.some((r) => r.isBreak === true));
+
+    // SmartArt node transformed into slide coordinates + Table colSpan
+    const dgmNode = s2.shapes.find((sh) => sh.paragraphs?.[0]?.text === 'SmartArt节点A');
+    assert.ok(dgmNode, 'SmartArt drawing1.xml shape must be rendered');
+    assert.ok(Math.abs(dgmNode.leftPct - 10) < 0.2 && dgmNode.fillCss === '#4472c4');
+    const tblShape = s2.shapes.find((sh) => sh.kind === 'table');
+    assert.ok(tblShape && tblShape.tableCells?.[0]?.[0]?.colSpan === 2, 'Table gridSpan=2 must be preserved');
+
+    // Deduplicated mediaMap & lazy app_read_pptx_media retrieval
+    assert.ok(richDeck.mediaMap?.['ppt/media/icon.png']?.startsWith('data:image/png;base64,'));
+    const largePic = s2.shapes.find((sh) => sh.mediaPath === 'ppt/media/large.png');
+    assert.ok(largePic && !largePic.imageDataUri, 'Oversize image must defer inline data URI');
+    const fetchedMedia = await client.callTool({
+      name: 'app_read_pptx_media',
+      arguments: { path: richPptxPath, mediaPath: 'ppt/media/large.png' },
+    });
+    assert.ok(fetchedMedia.structuredContent.totalSize > 280000);
+    assert.equal(fetchedMedia.structuredContent.mime, 'image/png');
+    assert.ok(fetchedMedia.structuredContent.base64.length > 0);
+
     // 10. Local HTML, Loopback Preview Gateway, Code, State Persistence
     const htmlRes = await client.callTool({
       name: 'app_render_html',
@@ -785,6 +1191,79 @@ async function main() {
 
     const bridgeBlockedTool = await callBridgeTool('office_edit_docx', { path: docxPath });
     assert.equal(bridgeBlockedTool.isError, true);
+
+    // 14b. Loopback bridge gzip /viewer & authenticated raw binary /api/file
+    const gzipResp = await new Promise((resolve, reject) => {
+      const req = http.get(
+        `${rt.origin}/viewer?dv_token=${encodeURIComponent(rt.token)}`,
+        { headers: { 'Accept-Encoding': 'gzip' } },
+        (res) => {
+          const chunks = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+        },
+      );
+      req.on('error', reject);
+    });
+    assert.equal(gzipResp.status, 200);
+    assert.equal(gzipResp.headers['content-encoding'], 'gzip');
+    assert.ok(String(gzipResp.headers.vary || '').toLowerCase().includes('accept-encoding'));
+    const gunzippedHtml = gunzipSync(gzipResp.body).toString('utf-8');
+    assert.ok(gunzippedHtml.includes('<!DOCTYPE html>'));
+    assert.ok(gzipResp.body.byteLength < Buffer.byteLength(gunzippedHtml, 'utf-8'));
+
+    const apiFileNoTok = await fetch(`${rt.origin}/api/file?path=${encodeURIComponent(docxPath)}`);
+    assert.equal(apiFileNoTok.status, 403);
+    await apiFileNoTok.body?.cancel();
+
+    const apiFileBadTok = await fetch(`${rt.origin}/api/file?path=${encodeURIComponent(docxPath)}`, {
+      headers: { 'x-doc-viewer-token': 'wrong-token' },
+    });
+    assert.equal(apiFileBadTok.status, 403);
+    await apiFileBadTok.body?.cancel();
+
+    const apiFileQueryOnly = await fetch(
+      `${rt.origin}/api/file?path=${encodeURIComponent(docxPath)}&dv_token=${encodeURIComponent(rt.token)}`,
+    );
+    assert.equal(apiFileQueryOnly.status, 403);
+    await apiFileQueryOnly.body?.cancel();
+
+    const apiFileDocxPath = path.join(fixtureDir, 'docs', 'bridge-raw-check.docx');
+    const origDocxBytes = await fs.readFile(docxPath);
+    await fs.writeFile(apiFileDocxPath, origDocxBytes);
+
+    const apiFileClean = await fetch(`${rt.origin}/api/file?path=${encodeURIComponent(apiFileDocxPath)}`, {
+      headers: { 'x-doc-viewer-token': rt.token },
+    });
+    assert.equal(apiFileClean.status, 200);
+    assert.equal(apiFileClean.headers.get('x-doc-viewer-draft'), '0');
+    const cleanBytes = Buffer.from(await apiFileClean.arrayBuffer());
+    assert.deepEqual(cleanBytes, origDocxBytes);
+
+    const stageRes = await callBridgeTool('app_save_docx_edits', {
+      path: apiFileDocxPath,
+      mode: 'draft',
+      summary: 'Draft binary check',
+      appendBlocks: [{ type: 'paragraph', text: 'Draft binary content' }],
+    });
+    assert.equal(stageRes.ok, true);
+
+    const apiFileDraft = await fetch(`${rt.origin}/api/file?path=${encodeURIComponent(apiFileDocxPath)}`, {
+      headers: { 'x-doc-viewer-token': rt.token },
+    });
+    assert.equal(apiFileDraft.status, 200);
+    assert.equal(apiFileDraft.headers.get('x-doc-viewer-draft'), '1');
+    const draftBytes = Buffer.from(await apiFileDraft.arrayBuffer());
+    assert.ok(draftBytes.byteLength > 0);
+    assert.equal(Buffer.compare(draftBytes, origDocxBytes) === 0, false);
+
+    const apiFileMissing = await fetch(
+      `${rt.origin}/api/file?path=${encodeURIComponent(path.join(fixtureDir, 'docs', 'does-not-exist-raw.docx'))}`,
+      { headers: { 'x-doc-viewer-token': rt.token } },
+    );
+    assert.equal(apiFileMissing.status, 404);
+    const missingJson = await apiFileMissing.json();
+    assert.equal(missingJson.ok, false);
 
     // 15. Recent History Delete & Auto-Prune for Deleted / Moved Files
     const histKeepPath = path.join(fixtureDir, 'docs', 'hist-keep.md');

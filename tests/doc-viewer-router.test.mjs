@@ -40,7 +40,6 @@ function resolveAntigravityZhPatchDir() {
     process.env.ANTIGRAVITY_ZH_PATCH_DIR,
     path.resolve(REPO_ROOT, '..', 'antigravity-zh-patch'),
     path.resolve(REPO_ROOT, '..', '..', 'antigravity-zh-patch', path.basename(REPO_ROOT)),
-    path.resolve(REPO_ROOT, '..', '..', 'antigravity-zh-patch', 'optimize_docx_rendering_fidelity'),
   ].filter((p) => typeof p === 'string' && p.trim());
   for (const candidate of candidates) {
     if (
@@ -1634,7 +1633,7 @@ async function runTests() {
       routerLive.destroy();
     }
 
-    // 3e. resolvePath 返回不存在文件时不得打开且弹出明确提示
+    // 3e. resolvePath 返回不存在文件时不得打开且弹出明确提示（且严格居中定位在对话区内，不被右侧 WebContentsView 遮挡）
     {
       const { doc, win } = createMockDom();
       const missingBridge = {
@@ -1643,6 +1642,7 @@ async function runTests() {
       };
       const convoView = doc.createElement('div');
       convoView.setAttribute('data-testid', 'conversation-view');
+      convoView._rect = { left: 260, top: 40, width: 520, height: 860, right: 780, bottom: 900 };
       const link = doc.createElement('a');
       link.setAttribute('href', 'file:///D:/reports/missing.docx');
       convoView.appendChild(link);
@@ -1664,15 +1664,69 @@ async function runTests() {
         routerMissing.getState().lastNotice.includes('对应文件已被删除或者移动至其他目录'),
         'lastNotice must describe deleted/moved file',
       );
+      const toastPortal = doc.getElementById('ag-doc-viewer-toast-portal');
+      const auxPortal = doc.getElementById('ag-doc-viewer-aux-portal');
+      assert.ok(toastPortal, 'Toast must render inside dedicated #ag-doc-viewer-toast-portal');
+      assert.ok(
+        String(toastPortal.style?.cssText || '').includes('z-index:2147483647'),
+        'Toast portal must have z-index:2147483647',
+      );
       const toastEl = doc.querySelector('[data-testid="ag-doc-viewer-toast"]');
       assert.ok(toastEl, 'Missing file must render router toast');
+      assert.equal(toastEl.parentElement, toastPortal, 'Toast must be mounted directly under #ag-doc-viewer-toast-portal');
+      assert.ok(!auxPortal || !auxPortal.querySelector('[data-testid="ag-doc-viewer-toast"]'), 'Toast must not be trapped inside #ag-doc-viewer-aux-portal');
+      assert.equal(toastEl.getAttribute('data-toast-region'), 'conversation');
+      assert.equal(toastEl.style.left, '520px');
+      assert.equal(toastEl.style.right, 'auto');
+      assert.equal(toastEl.style.transform, 'translateX(-50%)');
+      assert.ok(parseInt(toastEl.style.top, 10) >= 48, 'Toast top must stay below window titlebar');
+      const maxWidthSplit = parseInt(toastEl.style.maxWidth, 10);
+      assert.ok(
+        520 + maxWidthSplit / 2 <= 780 && 520 - maxWidthSplit / 2 >= 260,
+        `Split-pane toast [${520 - maxWidthSplit / 2}, ${520 + maxWidthSplit / 2}] must stay inside conversation column [260, 780]`,
+      );
       const toastTitle = toastEl.querySelector('.ag-doc-viewer-toast-title');
       const toastPath = toastEl.querySelector('.ag-doc-viewer-toast-path');
       assert.ok(toastTitle && toastTitle.textContent.includes('对应文件已被删除或者移动至其他目录'));
       assert.ok(toastPath && toastPath.textContent.includes('missing.docx'));
-      toastEl.querySelector('[data-testid="ag-doc-viewer-toast-close"]').click();
+
+      // 窄对话列：toast 最大宽度和居中位置仍须完全落在对话区 [260, 560] 内
+      convoView._rect = { left: 260, top: 40, width: 300, height: 860, right: 560, bottom: 900 };
+      win.dispatchClick(link);
+      await new Promise((r) => setTimeout(r, 20));
+      const narrowToastEl = doc.querySelector('[data-testid="ag-doc-viewer-toast"]');
+      assert.ok(narrowToastEl);
+      assert.equal(narrowToastEl.getAttribute('data-toast-region'), 'conversation');
+      assert.equal(narrowToastEl.style.left, '410px');
+      const narrowMaxWidth = parseInt(narrowToastEl.style.maxWidth, 10);
+      assert.ok(narrowMaxWidth <= 268, `Narrow conversation column toast maxWidth (${narrowMaxWidth}) must <= 268`);
+      assert.ok(
+        410 + narrowMaxWidth / 2 <= 560 && 410 - narrowMaxWidth / 2 >= 260,
+        'Narrow toast must remain strictly inside conversation column [260, 560]',
+      );
+
+      // 不对称宽容器防护：当外层 conversation-view 跨全屏 [260, 1440] 而输入栏 agent-input-box 仅占 [300, 740] 时，右边界不得侵入右侧 WebContentsView 区域
+      convoView._rect = { left: 260, top: 40, width: 1180, height: 860, right: 1440, bottom: 900 };
+      const composerBox = doc.createElement('div');
+      composerBox.setAttribute('data-testid', 'agent-input-box');
+      composerBox._rect = { left: 300, top: 760, width: 440, height: 80, right: 740, bottom: 840 };
+      convoView.appendChild(composerBox);
+      win.dispatchClick(link);
+      await new Promise((r) => setTimeout(r, 20));
+      const asymToastEl = doc.querySelector('[data-testid="ag-doc-viewer-toast"]');
+      assert.ok(asymToastEl);
+      assert.equal(asymToastEl.getAttribute('data-toast-region'), 'conversation');
+      const asymCenterX = parseInt(asymToastEl.style.left, 10);
+      const asymMaxWidth = parseInt(asymToastEl.style.maxWidth, 10);
+      assert.ok(
+        asymCenterX + asymMaxWidth / 2 <= 820,
+        `Asymmetry guard must keep toast right edge (${asymCenterX + asymMaxWidth / 2}) safely left of right-pane WebContentsView (<= 820)`,
+      );
+
+      asymToastEl.querySelector('[data-testid="ag-doc-viewer-toast-close"]').click();
       assert.equal(doc.querySelector('[data-testid="ag-doc-viewer-toast"]'), null, 'Toast close button should dismiss toast');
       routerMissing.destroy();
+      assert.equal(doc.getElementById('ag-doc-viewer-toast-portal'), null, 'destroy() must remove #ag-doc-viewer-toast-portal');
     }
 
     // 3f. 不覆盖对话的右侧栏兜底模式（分栏留白 CSS、iframe 复用、主题同步与关闭清理）

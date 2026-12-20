@@ -2,12 +2,76 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
-import JSZip from 'jszip';
-import * as XLSX from 'xlsx';
-import { DOMParser, XMLSerializer } from '@xmldom/xmldom';
+import type JSZipType from 'jszip';
+import type * as XLSXTypes from 'xlsx';
+import type { DOMParser as DOMParserType, XMLSerializer as XMLSerializerType } from '@xmldom/xmldom';
 import { MAX_CHUNK_BYTES, resolveInputPath } from './files.js';
 
-type XmlDoc = ReturnType<DOMParser['parseFromString']>;
+let jszipPromise: Promise<typeof JSZipType> | null = null;
+async function getJSZip(): Promise<typeof JSZipType> {
+  if (!jszipPromise) {
+    jszipPromise = import('jszip').then((mod) => {
+      const m = mod as unknown as { default?: typeof JSZipType };
+      return (typeof m.default === 'function' ? m.default : m) as typeof JSZipType;
+    });
+  }
+  return jszipPromise;
+}
+
+let xlsxPromise: Promise<typeof XLSXTypes> | null = null;
+async function getXlsx(): Promise<typeof XLSXTypes> {
+  if (!xlsxPromise) {
+    xlsxPromise = import('xlsx').then((mod) => {
+      const m = mod as unknown as typeof XLSXTypes & { default?: typeof XLSXTypes };
+      return typeof m.read === 'function' ? m : (m.default ?? m);
+    });
+  }
+  return xlsxPromise;
+}
+
+let xmlDomPromise: Promise<{ DOMParser: typeof DOMParserType; XMLSerializer: typeof XMLSerializerType }> | null = null;
+async function getXmlDom(): Promise<{ DOMParser: typeof DOMParserType; XMLSerializer: typeof XMLSerializerType }> {
+  if (!xmlDomPromise) {
+    xmlDomPromise = import('@xmldom/xmldom').then((mod) => {
+      const m = mod as unknown as {
+        DOMParser?: typeof DOMParserType;
+        XMLSerializer?: typeof XMLSerializerType;
+        default?: { DOMParser: typeof DOMParserType; XMLSerializer: typeof XMLSerializerType };
+      };
+      return m.DOMParser && m.XMLSerializer
+        ? { DOMParser: m.DOMParser, XMLSerializer: m.XMLSerializer }
+        : m.default!;
+    });
+  }
+  return xmlDomPromise;
+}
+import {
+  renderPptxBuffer,
+  readPptxMediaAsset,
+  type PptxGradientFill,
+  type PptxGradientStop,
+  type PptxParagraphModel,
+  type PptxRenderResult,
+  type PptxRunModel,
+  type PptxShapeModel,
+  type PptxSlideModel,
+  type PptxTableCellModel,
+} from './pptxRenderer.js';
+
+export {
+  renderPptxBuffer,
+  readPptxMediaAsset,
+  type PptxGradientFill,
+  type PptxGradientStop,
+  type PptxParagraphModel,
+  type PptxRenderResult,
+  type PptxRunModel,
+  type PptxShapeModel,
+  type PptxSlideModel,
+  type PptxTableCellModel,
+};
+
+type XmlDoc = ReturnType<DOMParserType['parseFromString']>;
 type XmlEl = ReturnType<XmlDoc['createElementNS']>;
 
 export interface WorktreeVersionEntry {
@@ -80,43 +144,6 @@ export interface XlsxEditInput {
     sheet?: string;
     rows: Array<Array<string | number | boolean>>;
   }>;
-}
-
-export interface PptxParagraphModel {
-  text: string;
-  align?: 'left' | 'center' | 'right';
-  fontSizePt?: number;
-  bold?: boolean;
-  colorHex?: string;
-}
-
-export interface PptxShapeModel {
-  id: string;
-  kind: 'text' | 'image' | 'table';
-  leftPct: number;
-  topPct: number;
-  widthPct: number;
-  heightPct: number;
-  fillHex?: string;
-  paragraphs?: PptxParagraphModel[];
-  imageDataUri?: string;
-  tableRows?: string[][];
-}
-
-export interface PptxSlideModel {
-  slideNumber: number;
-  title: string;
-  widthPt: number;
-  heightPt: number;
-  shapes: PptxShapeModel[];
-  plainText: string;
-}
-
-export interface PptxRenderResult {
-  slideCount: number;
-  widthPt: number;
-  heightPt: number;
-  slides: PptxSlideModel[];
 }
 
 export interface PptxEditInput {
@@ -265,7 +292,8 @@ function setParagraphText(doc: XmlDoc, pEl: XmlEl, text: string): void {
   pEl.appendChild(rEl);
 }
 
-function buildMinimalDocxBuffer(): Promise<Buffer> {
+async function buildMinimalDocxBuffer(): Promise<Buffer> {
+  const JSZip = await getJSZip();
   const zip = new JSZip();
   zip.file(
     '[Content_Types].xml',
@@ -316,6 +344,7 @@ function buildMinimalDocxBuffer(): Promise<Buffer> {
 }
 
 export async function inspectDocxBuffer(buf: Buffer): Promise<DocxInspectResult> {
+  const [JSZip, { DOMParser }] = await Promise.all([getJSZip(), getXmlDom()]);
   const zip = await JSZip.loadAsync(buf);
   const xmlFile = zip.file('word/document.xml');
   if (!xmlFile) throw new Error('Invalid .docx: missing word/document.xml');
@@ -371,6 +400,7 @@ export async function inspectDocxBuffer(buf: Buffer): Promise<DocxInspectResult>
 }
 
 export async function editDocxBuffer(baseBuf: Buffer | null, edits: DocxEditInput): Promise<Buffer> {
+  const [JSZip, { DOMParser, XMLSerializer }] = await Promise.all([getJSZip(), getXmlDom()]);
   const sourceBuf = baseBuf ?? (await buildMinimalDocxBuffer());
   const zip = await JSZip.loadAsync(sourceBuf);
   const xmlFile = zip.file('word/document.xml');
@@ -467,13 +497,14 @@ export async function editDocxBuffer(baseBuf: Buffer | null, edits: DocxEditInpu
   return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
 }
 
-export function editSpreadsheetBuffer(
+export async function editSpreadsheetBuffer(
   baseBuf: Buffer | null,
   filePath: string,
   edits: XlsxEditInput,
-): Buffer {
+): Promise<Buffer> {
+  const XLSX = await getXlsx();
   const ext = path.extname(filePath).toLowerCase();
-  let wb: XLSX.WorkBook;
+  let wb: XLSXTypes.WorkBook;
 
   if (!baseBuf) {
     wb = XLSX.utils.book_new();
@@ -506,7 +537,7 @@ export function editSpreadsheetBuffer(
     }
   }
 
-  const ensureSheet = (sheetName?: string): XLSX.WorkSheet => {
+  const ensureSheet = (sheetName?: string): XLSXTypes.WorkSheet => {
     const target = sheetName && wb.Sheets[sheetName] ? sheetName : wb.SheetNames[0];
     if (!target) {
       const ws = XLSX.utils.aoa_to_sheet([['']]);
@@ -572,15 +603,6 @@ export function editSpreadsheetBuffer(
   return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
 }
 
-const PPTX_MEDIA_MIME: Record<string, string> = {
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.gif': 'image/gif',
-  '.webp': 'image/webp',
-  '.svg': 'image/svg+xml',
-};
-
 function makeSlideXml(title: string, bullets: string[]): string {
   const A_NS = 'http://schemas.openxmlformats.org/drawingml/2006/main';
   const P_NS = 'http://schemas.openxmlformats.org/presentationml/2006/main';
@@ -614,6 +636,7 @@ function makeSlideXml(title: string, bullets: string[]): string {
 }
 
 async function buildMinimalPptxBuffer(slides: Array<{ title: string; bullets: string[] }>): Promise<Buffer> {
+  const JSZip = await getJSZip();
   const zip = new JSZip();
   const count = Math.max(1, slides.length);
   const slideOverrides = Array.from(
@@ -674,167 +697,6 @@ async function buildMinimalPptxBuffer(slides: Array<{ title: string; bullets: st
   return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
 }
 
-export async function renderPptxBuffer(buf: Buffer): Promise<PptxRenderResult> {
-  const zip = await JSZip.loadAsync(buf);
-  const parser = new DOMParser();
-
-  let slideWidthEmu = 12192000;
-  let slideHeightEmu = 6858000;
-  const presFile = zip.file('ppt/presentation.xml');
-  if (presFile) {
-    const presDoc = parser.parseFromString(await presFile.async('string'), 'text/xml');
-    const sldSz = descendantsByLocalName(presDoc, 'sldSz')[0];
-    if (sldSz) {
-      slideWidthEmu = Number(sldSz.getAttribute('cx')) || slideWidthEmu;
-      slideHeightEmu = Number(sldSz.getAttribute('cy')) || slideHeightEmu;
-    }
-  }
-
-  const slidePaths = Object.keys(zip.files)
-    .filter((k) => /^ppt\/slides\/slide\d+\.xml$/i.test(k))
-    .sort((a, b) => {
-      const na = Number(/slide(\d+)\.xml/i.exec(a)?.[1] || 0);
-      const nb = Number(/slide(\d+)\.xml/i.exec(b)?.[1] || 0);
-      return na - nb;
-    });
-
-  const widthPt = Math.round(slideWidthEmu / 12700);
-  const heightPt = Math.round(slideHeightEmu / 12700);
-  let remainingImageBudget = 450 * 1024;
-  const slides: PptxSlideModel[] = [];
-
-  for (let i = 0; i < slidePaths.length; i++) {
-    const slidePath = slidePaths[i];
-    const slideXml = await zip.file(slidePath)!.async('string');
-    const slideDoc = parser.parseFromString(slideXml, 'text/xml');
-
-    const relPath = slidePath.replace('ppt/slides/', 'ppt/slides/_rels/') + '.rels';
-    const relMap = new Map<string, string>();
-    const relFile = zip.file(relPath);
-    if (relFile) {
-      const relDoc = parser.parseFromString(await relFile.async('string'), 'text/xml');
-      for (const rel of descendantsByLocalName(relDoc, 'Relationship')) {
-        const id = rel.getAttribute('Id');
-        const target = rel.getAttribute('Target');
-        if (id && target) {
-          const resolved = path.posix.normalize(path.posix.join('ppt/slides', target));
-          relMap.set(id, resolved);
-        }
-      }
-    }
-
-    const shapes: PptxShapeModel[] = [];
-    const plainLines: string[] = [];
-    let title = '';
-    let shapeSeq = 0;
-
-    const extractXfrm = (el: XmlEl) => {
-      const xfrm = descendantsByLocalName(el, 'xfrm')[0];
-      const off = xfrm ? childElements(xfrm, 'off')[0] : undefined;
-      const ext = xfrm ? childElements(xfrm, 'ext')[0] : undefined;
-      const x = Number(off?.getAttribute('x') || 0);
-      const y = Number(off?.getAttribute('y') || 0);
-      const cx = Number(ext?.getAttribute('cx') || slideWidthEmu * 0.8);
-      const cy = Number(ext?.getAttribute('cy') || slideHeightEmu * 0.2);
-      return {
-        leftPct: Math.max(0, Math.min(95, (x / slideWidthEmu) * 100)),
-        topPct: Math.max(0, Math.min(95, (y / slideHeightEmu) * 100)),
-        widthPct: Math.max(5, Math.min(100, (cx / slideWidthEmu) * 100)),
-        heightPct: Math.max(5, Math.min(100, (cy / slideHeightEmu) * 100)),
-      };
-    };
-
-    for (const sp of descendantsByLocalName(slideDoc, 'sp')) {
-      const ph = descendantsByLocalName(sp, 'ph')[0];
-      const phType = ph?.getAttribute('type') || '';
-      const txBody = childElements(sp, 'txBody')[0];
-      if (!txBody) continue;
-
-      const paragraphs: PptxParagraphModel[] = [];
-      for (const pEl of childElements(txBody, 'p')) {
-        const pPr = childElements(pEl, 'pPr')[0];
-        const algn = pPr?.getAttribute('algn');
-        const align: PptxParagraphModel['align'] =
-          algn === 'ctr' ? 'center' : algn === 'r' ? 'right' : 'left';
-        const texts = descendantsByLocalName(pEl, 't')
-          .map((t) => t.textContent || '')
-          .join('');
-        if (!texts.trim()) continue;
-        const firstRPr = descendantsByLocalName(pEl, 'rPr')[0];
-        const szAttr = firstRPr?.getAttribute('sz');
-        const fontSizePt = szAttr ? Math.round(Number(szAttr) / 100) : phType.includes('title') ? 32 : 18;
-        const bold = firstRPr?.getAttribute('b') === '1' || phType.includes('title');
-        const colorEl = firstRPr ? descendantsByLocalName(firstRPr, 'srgbClr')[0] : undefined;
-        const colorHex = colorEl?.getAttribute('val') ? `#${colorEl.getAttribute('val')}` : undefined;
-        paragraphs.push({ text: texts, align, fontSizePt, bold, colorHex });
-        plainLines.push(texts);
-        if (!title && (phType.includes('title') || shapes.length === 0)) {
-          title = texts;
-        }
-      }
-      if (!paragraphs.length) continue;
-      shapeSeq += 1;
-      shapes.push({
-        id: `sp-${shapeSeq}`,
-        kind: 'text',
-        ...extractXfrm(sp),
-        paragraphs,
-      });
-    }
-
-    for (const pic of descendantsByLocalName(slideDoc, 'pic')) {
-      const blip = descendantsByLocalName(pic, 'blip')[0];
-      const embedId = blip?.getAttribute('r:embed') || blip?.getAttribute('embed');
-      const mediaPath = embedId ? relMap.get(embedId) : undefined;
-      if (!mediaPath || !zip.file(mediaPath)) continue;
-      const mime = PPTX_MEDIA_MIME[path.extname(mediaPath).toLowerCase()];
-      if (!mime) continue;
-      const imgBuf = await zip.file(mediaPath)!.async('nodebuffer');
-      if (imgBuf.byteLength > remainingImageBudget) continue;
-      remainingImageBudget -= imgBuf.byteLength;
-      shapeSeq += 1;
-      shapes.push({
-        id: `pic-${shapeSeq}`,
-        kind: 'image',
-        ...extractXfrm(pic),
-        imageDataUri: `data:${mime};base64,${imgBuf.toString('base64')}`,
-      });
-    }
-
-    for (const gf of descendantsByLocalName(slideDoc, 'graphicFrame')) {
-      const tbl = descendantsByLocalName(gf, 'tbl')[0];
-      if (!tbl) continue;
-      const tableRows = childElements(tbl, 'tr').map((tr) =>
-        childElements(tr, 'tc').map((tc) =>
-          descendantsByLocalName(tc, 't')
-            .map((t) => t.textContent || '')
-            .join('')
-            .trim(),
-        ),
-      );
-      if (!tableRows.length) continue;
-      shapeSeq += 1;
-      shapes.push({
-        id: `tbl-${shapeSeq}`,
-        kind: 'table',
-        ...extractXfrm(gf),
-        tableRows,
-      });
-    }
-
-    slides.push({
-      slideNumber: i + 1,
-      title: title || `Slide ${i + 1}`,
-      widthPt,
-      heightPt,
-      shapes,
-      plainText: plainLines.join('\n'),
-    });
-  }
-
-  return { slideCount: slides.length, widthPt, heightPt, slides };
-}
-
 export async function editPptxBuffer(baseBuf: Buffer | null, edits: PptxEditInput): Promise<Buffer> {
   if (!baseBuf) {
     const initialSlides =
@@ -847,6 +709,7 @@ export async function editPptxBuffer(baseBuf: Buffer | null, edits: PptxEditInpu
     return buf;
   }
 
+  const [JSZip, { DOMParser, XMLSerializer }] = await Promise.all([getJSZip(), getXmlDom()]);
   const zip = await JSZip.loadAsync(baseBuf);
   const parser = new DOMParser();
   const serializer = new XMLSerializer();
@@ -1227,6 +1090,7 @@ export class WorktreeManager {
     }
 
     if (meta.kind === 'spreadsheet') {
+      const XLSX = await getXlsx();
       const readWb = (b: Buffer) => {
         const ext = path.extname(resolved).toLowerCase();
         if (ext === '.csv' || ext === '.tsv') {
@@ -1272,8 +1136,8 @@ export class WorktreeManager {
       };
     }
 
-    const slidesBefore = trunkBuf ? await renderPptxBuffer(trunkBuf) : { slides: [] };
-    const slidesAfter = await renderPptxBuffer(draftBuf);
+    const slidesBefore = trunkBuf ? await renderPptxBuffer(trunkBuf, { includeMedia: false }) : { slides: [] };
+    const slidesAfter = await renderPptxBuffer(draftBuf, { includeMedia: false });
     const maxS = Math.max(slidesBefore.slides.length, slidesAfter.slides.length);
     const changedSlides: Array<{ slideNumber: number; before: string; after: string }> = [];
     for (let i = 0; i < maxS; i++) {

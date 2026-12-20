@@ -1,6 +1,6 @@
 import type { ViewerMcpClient } from '../mcpClient';
 import { buildShadowHtmlDocument } from '../htmlShadowAdapter';
-import { base64ToUint8Array, type OutlineNode } from './pdfViewer';
+import type { OutlineNode } from './pdfViewer';
 
 export interface SimpleViewerController {
   getContextSummary: () => string;
@@ -28,36 +28,26 @@ function escapeHtml(s: string): string {
 export async function mountRichDocView(opts: {
   container: HTMLElement;
   mcp: ViewerMcpClient;
-  kind: 'markdown' | 'docx';
+  kind: 'markdown';
   filePath: string;
   onOutline?: (items: OutlineNode[]) => void;
 }): Promise<SimpleViewerController> {
-  const { container, mcp, kind, filePath } = opts;
+  const { container, mcp, filePath } = opts;
   container.innerHTML = `<div class="empty-hint">正在解析文档…</div>`;
 
-  const toolName = kind === 'markdown' ? 'app_render_markdown' : 'app_render_docx';
   const data = await mcp.callTool<{
     html: string;
     toc: Array<{ id: string; level: number; text: string }>;
     truncated?: boolean;
-    warnings?: string[];
-    wordCount?: number;
-    omittedImages?: number;
-  }>(toolName, { path: filePath });
+  }>('app_render_markdown', { path: filePath });
 
   let fontSize = 13.5;
 
-  const extraMeta = [
-    data.truncated ? '已截断前 5 MiB' : '',
-    data.wordCount !== undefined ? `约 ${data.wordCount} 词` : '',
-    data.omittedImages ? `${data.omittedImages} 张大图已省略` : '',
-  ]
-    .filter(Boolean)
-    .join(' · ');
+  const extraMeta = data.truncated ? '已截断前 5 MiB' : '';
 
   container.innerHTML = `
     <div class="subtoolbar">
-      <span style="font-weight:600">${kind === 'markdown' ? 'Markdown' : 'Word (.docx)'}</span>
+      <span style="font-weight:600">Markdown</span>
       ${extraMeta ? `<span style="font-size:11px;color:var(--fg-2)">${escapeHtml(extraMeta)}</span>` : ''}
       <span class="spacer"></span>
       <button id="doc-font-down" class="btn-sm">A-</button>
@@ -100,154 +90,6 @@ export async function mountRichDocView(opts: {
       const target = proseEl.querySelector<HTMLElement>(`#${CSS.escape(id)}`);
       target?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     },
-  };
-}
-
-export async function mountSpreadsheetView(opts: {
-  container: HTMLElement;
-  mcp: ViewerMcpClient;
-  filePath: string;
-  initialSheet?: string;
-  initialPage?: number;
-  onSheetChange?: (sheet: string) => void;
-}): Promise<SimpleViewerController> {
-  const { container, mcp, filePath } = opts;
-  let activeSheet = opts.initialSheet;
-  let page = opts.initialPage ?? 1;
-  let search = '';
-  let firstRowHeader = true;
-  let latestRowsCsv = '';
-
-  container.innerHTML = `
-    <div class="subtoolbar">
-      <input id="ss-search" type="search" placeholder="筛选行…" style="width:140px" />
-      <label style="font-size:11.5px;display:inline-flex;align-items:center;gap:4px;cursor:pointer">
-        <input id="ss-header-toggle" type="checkbox" checked /> 首行作表头
-      </label>
-      <span class="spacer"></span>
-      <button id="ss-prev" class="btn-sm">上一页</button>
-      <span id="ss-page-info" style="font-size:11.5px;color:var(--fg-2)">1/1</span>
-      <button id="ss-next" class="btn-sm">下一页</button>
-      <button id="ss-copy" class="btn-sm">复制本页 CSV</button>
-    </div>
-    <div id="ss-sheets" class="sheet-tabs"></div>
-    <div id="ss-wrap" class="sheet-wrap">
-      <div class="empty-hint">正在解析表格…</div>
-    </div>
-  `;
-
-  const sheetsEl = container.querySelector<HTMLElement>('#ss-sheets')!;
-  const wrapEl = container.querySelector<HTMLElement>('#ss-wrap')!;
-  const pageInfoEl = container.querySelector<HTMLElement>('#ss-page-info')!;
-  const searchInput = container.querySelector<HTMLInputElement>('#ss-search')!;
-  const headerToggle = container.querySelector<HTMLInputElement>('#ss-header-toggle')!;
-
-  let currentTotalPages = 1;
-
-  async function loadSheet() {
-    const res = await mcp.callTool<{
-      sheetNames: string[];
-      activeSheet: string;
-      columns: string[];
-      rows: Array<{ rowNumber: number; cells: string[] }>;
-      totalRows: number;
-      filteredRows: number;
-      totalCols: number;
-      page: number;
-      totalPages: number;
-    }>('app_render_spreadsheet', {
-      path: filePath,
-      sheetName: activeSheet,
-      page,
-      pageSize: 150,
-      search,
-    });
-
-    activeSheet = res.activeSheet;
-    page = res.page;
-    currentTotalPages = res.totalPages;
-    pageInfoEl.textContent = `${res.page}/${res.totalPages} (${res.filteredRows} 行)`;
-
-    sheetsEl.innerHTML = '';
-    for (const name of res.sheetNames) {
-      const btn = document.createElement('button');
-      btn.className = `sheet-tab ${name === res.activeSheet ? 'active' : ''}`;
-      btn.textContent = name;
-      btn.addEventListener('click', () => {
-        activeSheet = name;
-        page = 1;
-        opts.onSheetChange?.(name);
-        void loadSheet();
-      });
-      sheetsEl.appendChild(btn);
-    }
-
-    if (res.rows.length === 0) {
-      wrapEl.innerHTML = `<div class="empty-hint">当前筛选结果为空</div>`;
-      latestRowsCsv = '';
-      return;
-    }
-
-    const useFirstAsHeader = firstRowHeader && res.page === 1 && !search.trim() && res.rows.length > 0;
-    const headerCells = useFirstAsHeader ? res.rows[0].cells : res.columns;
-    const bodyRows = useFirstAsHeader ? res.rows.slice(1) : res.rows;
-
-    const ths = headerCells.map((h) => `<th title="${escapeHtml(h)}">${escapeHtml(h)}</th>`).join('');
-    const trs = bodyRows
-      .map(
-        (r) =>
-          `<tr><td class="row-num">${r.rowNumber}</td>${r.cells
-            .map((c) => `<td title="${escapeHtml(c)}">${escapeHtml(c)}</td>`)
-            .join('')}</tr>`,
-      )
-      .join('');
-
-    wrapEl.innerHTML = `<table class="sheet-table"><thead><tr><th class="row-num">#</th>${ths}</tr></thead><tbody>${trs}</tbody></table>`;
-
-    latestRowsCsv = res.rows
-      .slice(0, 60)
-      .map((r) => r.cells.map((c) => `"${c.replace(/"/g, '""')}"`).join(','))
-      .join('\n');
-  }
-
-  let timer: number | undefined;
-  searchInput.addEventListener('input', () => {
-    window.clearTimeout(timer);
-    timer = window.setTimeout(() => {
-      search = searchInput.value;
-      page = 1;
-      void loadSheet();
-    }, 250);
-  });
-
-  headerToggle.addEventListener('change', () => {
-    firstRowHeader = headerToggle.checked;
-    void loadSheet();
-  });
-
-  container.querySelector('#ss-prev')!.addEventListener('click', () => {
-    if (page > 1) {
-      page -= 1;
-      void loadSheet();
-    }
-  });
-
-  container.querySelector('#ss-next')!.addEventListener('click', () => {
-    if (page < currentTotalPages) {
-      page += 1;
-      void loadSheet();
-    }
-  });
-
-  container.querySelector('#ss-copy')!.addEventListener('click', async () => {
-    await navigator.clipboard?.writeText(latestRowsCsv);
-  });
-
-  await loadSheet();
-
-  return {
-    getContextSummary: () =>
-      `Sheet: ${activeSheet || 'default'} (Page ${page}/${currentTotalPages})\n${latestRowsCsv.slice(0, 5000)}`,
   };
 }
 
@@ -715,27 +557,8 @@ export async function mountImageView(opts: {
   if (opts.rawBuffer) {
     blobUrl = URL.createObjectURL(new Blob([opts.rawBuffer], { type: mime }));
   } else if (filePath) {
-    const parts: Uint8Array[] = [];
-    let offset = 0;
-    while (true) {
-      const chunk = await mcp.callTool<{
-        base64: string;
-        bytesRead: number;
-        eof: boolean;
-      }>('app_read_file_chunk', { path: filePath, offset, length: 384 * 1024 });
-      if (chunk.bytesRead > 0) {
-        parts.push(base64ToUint8Array(chunk.base64));
-        offset += chunk.bytesRead;
-      }
-      if (chunk.eof || chunk.bytesRead === 0) break;
-    }
-    const merged = new Uint8Array(offset);
-    let pos = 0;
-    for (const p of parts) {
-      merged.set(p, pos);
-      pos += p.byteLength;
-    }
-    blobUrl = URL.createObjectURL(new Blob([merged], { type: mime }));
+    const { bytes } = await mcp.readBinaryFile(filePath, { useDraft: true });
+    blobUrl = URL.createObjectURL(new Blob([bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer], { type: mime }));
   }
 
   let fit = true;

@@ -1,8 +1,44 @@
 import fs from 'node:fs/promises';
-import { DOMParser } from '@xmldom/xmldom';
-import * as CFB from 'cfb';
-import JSZip from 'jszip';
+import type { DOMParser as DOMParserType } from '@xmldom/xmldom';
+import type * as CFBTypes from 'cfb';
+import type JSZipType from 'jszip';
 import { resolveInputPath } from './files.js';
+
+let jszipPromise: Promise<typeof JSZipType> | null = null;
+async function getJSZip(): Promise<typeof JSZipType> {
+  if (!jszipPromise) {
+    jszipPromise = import('jszip').then((mod) => {
+      const m = mod as unknown as { default?: typeof JSZipType };
+      return (typeof m.default === 'function' ? m.default : m) as typeof JSZipType;
+    });
+  }
+  return jszipPromise;
+}
+
+let cfbPromise: Promise<typeof CFBTypes> | null = null;
+async function getCfb(): Promise<typeof CFBTypes> {
+  if (!cfbPromise) {
+    cfbPromise = import('cfb').then((mod) => {
+      const m = mod as unknown as typeof CFBTypes & { default?: typeof CFBTypes };
+      return typeof m.read === 'function' ? m : (m.default ?? m);
+    });
+  }
+  return cfbPromise;
+}
+
+let xmlDomPromise: Promise<{ DOMParser: typeof DOMParserType }> | null = null;
+async function getXmlDom(): Promise<{ DOMParser: typeof DOMParserType }> {
+  if (!xmlDomPromise) {
+    xmlDomPromise = import('@xmldom/xmldom').then((mod) => {
+      const m = mod as unknown as {
+        DOMParser?: typeof DOMParserType;
+        default?: { DOMParser: typeof DOMParserType };
+      };
+      return m.DOMParser ? { DOMParser: m.DOMParser } : m.default!;
+    });
+  }
+  return xmlDomPromise;
+}
 import type { PptxRenderResult, PptxShapeModel, PptxSlideModel } from './officeWorktree.js';
 import { escapeHtml, extractTocAndAddIds, sanitizeHtml, type TocItem } from './renderers.js';
 
@@ -215,7 +251,7 @@ function splitWordTextIntoPages(rawText: string): DocBlock[][] {
   return pages;
 }
 
-function parseWord97BinaryText(buf: Buffer): string {
+function parseWord97BinaryText(CFB: typeof CFBTypes, buf: Buffer): string {
   const cfb = CFB.read(buf, { type: 'buffer' });
   const wdEntry = CFB.find(cfb, 'WordDocument');
   if (!wdEntry || !wdEntry.content?.length) {
@@ -560,6 +596,7 @@ function parseRtfText(rawRtf: string): DocBlock[][] {
 }
 
 async function parseOdtContent(buf: Buffer): Promise<DocBlock[][]> {
+  const [JSZip, { DOMParser }] = await Promise.all([getJSZip(), getXmlDom()]);
   const zip = await JSZip.loadAsync(buf);
   const contentFile = zip.file('content.xml');
   if (!contentFile) throw new Error('ODT 文件缺少 content.xml');
@@ -671,6 +708,7 @@ export async function renderLegacyDocument(rawPath: string): Promise<LegacyDocRe
 
   // 1. ZIP signature (could be misnamed .docx or .odt)
   if (buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04) {
+    const JSZip = await getJSZip();
     const zip = await JSZip.loadAsync(buf);
     if (zip.file('word/document.xml')) {
       return {
@@ -734,9 +772,10 @@ export async function renderLegacyDocument(rawPath: string): Promise<LegacyDocRe
     '旧版二进制 .doc/.wps 文档只读 A4 视图（已离线解析正文、标题与表格；需编辑时可通过右上角「打开方式」调用 Word / WPS）。',
   ];
 
+  const CFB = await getCfb();
   let rawText = '';
   try {
-    rawText = parseWord97BinaryText(buf);
+    rawText = parseWord97BinaryText(CFB, buf);
   } catch (err) {
     notices.push(`结构化流回退扫描（${err instanceof Error ? err.message : String(err)}）`);
     try {
@@ -811,6 +850,7 @@ export async function renderLegacyPpt(rawPath: string): Promise<LegacyPptRenderR
   const buf = await fs.readFile(filePath);
 
   if (buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04) {
+    const JSZip = await getJSZip();
     const zip = await JSZip.loadAsync(buf);
     if (zip.file('ppt/presentation.xml')) {
       return {
@@ -825,6 +865,7 @@ export async function renderLegacyPpt(rawPath: string): Promise<LegacyPptRenderR
     }
   }
 
+  const CFB = await getCfb();
   const cfb = CFB.read(buf, { type: 'buffer' });
   const pptEntry = CFB.find(cfb, 'PowerPoint Document');
   if (!pptEntry || !pptEntry.content?.length) {

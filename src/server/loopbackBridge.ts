@@ -3,6 +3,7 @@ import { readFileSync, rmSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
+import { gzipSync } from 'node:zlib';
 
 const MAX_API_BODY_BYTES = 8 * 1024 * 1024;
 const BRIDGE_VERSION = '1.2.0';
@@ -17,6 +18,7 @@ export interface LoopbackBridgeOptions {
   dataDir: string;
   appHtmlPath: string;
   previewOrigin?: string | null;
+  readActiveFile?: (rawPath: string, useDraft: boolean) => Promise<{ buffer: Buffer; isDraft: boolean }>;
   callTool: (name: string, args: Record<string, unknown>) => Promise<BridgeToolResult>;
 }
 
@@ -67,7 +69,9 @@ export class LoopbackViewerBridge {
   private readonly runtimePath: string;
   private readonly appHtmlPath: string;
   private readonly previewOrigin: string | null;
+  private readonly readActiveFile: LoopbackBridgeOptions['readActiveFile'];
   private readonly callTool: LoopbackBridgeOptions['callTool'];
+  private appHtmlCache: { mtimeMs: number; rawBuf: Buffer; gzipBuf: Buffer } | null = null;
   private readonly token: string;
   private readonly eventClients = new Set<{ res: http.ServerResponse; scope: string }>();
   private readonly pendingOpenByScope = new Map<string, { payload: Record<string, unknown>; expiresAt: number }>();
@@ -86,6 +90,7 @@ export class LoopbackViewerBridge {
     this.runtimePath = path.join(this.dataDir, 'runtime.json');
     this.appHtmlPath = opts.appHtmlPath;
     this.previewOrigin = opts.previewOrigin ?? null;
+    this.readActiveFile = opts.readActiveFile;
     this.callTool = opts.callTool;
     this.token = crypto.randomBytes(24).toString('hex');
   }
@@ -397,17 +402,73 @@ export class LoopbackViewerBridge {
         sendText(res, 403, 'Forbidden');
         return;
       }
-      const html = await fs.readFile(this.appHtmlPath, 'utf-8');
-      const bodyBuf = Buffer.from(html, 'utf-8');
+      const st = await fs.stat(this.appHtmlPath);
+      let cached = this.appHtmlCache;
+      if (!cached || cached.mtimeMs !== st.mtimeMs) {
+        const rawBuf = await fs.readFile(this.appHtmlPath);
+        const gzipBuf = gzipSync(rawBuf);
+        cached = { mtimeMs: st.mtimeMs, rawBuf, gzipBuf };
+        this.appHtmlCache = cached;
+      }
+      const acceptEncoding =
+        typeof req.headers['accept-encoding'] === 'string' ? req.headers['accept-encoding'] : '';
+      const useGzip = /\bgzip\b/i.test(acceptEncoding);
+      const bodyBuf = useGzip ? cached.gzipBuf : cached.rawBuf;
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
         'Referrer-Policy': 'no-referrer',
         'Content-Security-Policy': this.buildViewerCsp(),
+        ...(useGzip ? { 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding' } : {}),
         'Content-Length': bodyBuf.byteLength,
       });
       res.end(bodyBuf);
+      return;
+    }
+
+    if (pathname === '/api/file') {
+      if (method !== 'GET') {
+        res.setHeader('Allow', 'GET');
+        sendText(res, 405, 'Method Not Allowed');
+        return;
+      }
+      if (!this.isAllowedOrigin(req)) {
+        sendText(res, 403, 'Forbidden origin');
+        return;
+      }
+      if (!constantTimeTokenEquals(headerToken, this.token)) {
+        sendText(res, 403, 'Forbidden');
+        return;
+      }
+      const rawPath = (parsedUrl.searchParams.get('path') ?? '').trim();
+      if (!rawPath) {
+        sendJson(res, 400, { ok: false, isError: true, errorText: 'Missing path' });
+        return;
+      }
+      if (!this.readActiveFile) {
+        sendJson(res, 501, { ok: false, isError: true, errorText: 'Binary file streaming unavailable' });
+        return;
+      }
+      const useDraft = parsedUrl.searchParams.get('useDraft') !== '0';
+      try {
+        const { buffer, isDraft } = await this.readActiveFile(rawPath, useDraft);
+        res.writeHead(200, {
+          'Content-Type': 'application/octet-stream',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'Referrer-Policy': 'no-referrer',
+          'X-Doc-Viewer-Draft': isDraft ? '1' : '0',
+          'Content-Length': buffer.byteLength,
+        });
+        res.end(buffer);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const code = (err as { code?: unknown } | null)?.code;
+        const missing =
+          code === 'ENOENT' || code === 'ENOTDIR' || msg.includes('ENOENT') || msg.includes('Path is not a file');
+        sendJson(res, missing ? 404 : 500, { ok: false, isError: true, errorText: msg });
+      }
       return;
     }
 

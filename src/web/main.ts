@@ -103,6 +103,8 @@ const tabs: OpenTab[] = [];
 const openWithCache = new Map<string, OpenWithResult>();
 let activeTabId: string | null = null;
 let currentDir = '';
+let loadedDir: string | null = null;
+let pendingDirLoad: string | null = null;
 let quickRoots: Array<{ label: string; path: string }> = [];
 let currentEntries: FileEntry[] = [];
 let activeFilter = 'all';
@@ -129,6 +131,7 @@ let activeLegacyDocCtrl: LegacyDocController | null = null;
 let activeSheetCtrl: SheetController | null = null;
 let activeSlideCtrl: SlideController | null = null;
 let activeSimpleCtrl: SimpleViewerController | null = null;
+let idleOpenWithTimer: number | undefined;
 
 const $ = <T extends HTMLElement>(sel: string) => document.querySelector<T>(sel)!;
 
@@ -271,6 +274,8 @@ function selectLeftDrawerTab(target: 'files' | 'outline' | 'history') {
   });
   if (target === 'history') {
     void refreshAndPruneHistory();
+  } else if (target === 'files' && pendingDirLoad && pendingDirLoad !== loadedDir) {
+    void navigateDir(pendingDirLoad, { saveState: false });
   }
   syncDrawerBackdrop();
 }
@@ -282,6 +287,14 @@ function setLeftDrawerOpen(open: boolean) {
   }
   if (open && document.getElementById('drawer-history')?.classList.contains('active')) {
     void refreshAndPruneHistory();
+  }
+  if (
+    open &&
+    document.getElementById('drawer-files')?.classList.contains('active') &&
+    pendingDirLoad &&
+    pendingDirLoad !== loadedDir
+  ) {
+    void navigateDir(pendingDirLoad, { saveState: false });
   }
   syncDrawerBackdrop();
 }
@@ -346,6 +359,8 @@ function syncFloatingCapsule() {
 
   const showZoom =
     (tab.kind === 'docx' && tab.mode === 'print') ||
+    (tab.kind === 'slides' && tab.mode === 'print') ||
+    tab.kind === 'legacy_ppt' ||
     tab.kind === 'legacy_doc' ||
     tab.kind === 'pdf';
   floatZoomGroupEl.classList.toggle('hidden', !showZoom);
@@ -369,6 +384,7 @@ function applyZoomToActiveViewer(zoom: 'fit' | number) {
   if (activeDocxCtrl) activeDocxCtrl.setZoom(zoom);
   if (activeLegacyDocCtrl) activeLegacyDocCtrl.setZoom(zoom);
   if (activePdfCtrl) activePdfCtrl.setZoom(zoom);
+  if (activeSlideCtrl?.setZoom) activeSlideCtrl.setZoom(zoom);
   syncFloatingCapsule();
 }
 
@@ -835,7 +851,8 @@ function persistOpenTabs(immediate = false): void {
   }
 }
 
-async function navigateDir(dirPath: string) {
+async function navigateDir(dirPath: string, opts: { saveState?: boolean } = {}) {
+  pendingDirLoad = null;
   try {
     const res = await mcp.callTool<{
       dir: string;
@@ -844,13 +861,17 @@ async function navigateDir(dirPath: string) {
       quickRoots: Array<{ label: string; path: string }>;
     }>('app_list_dir', { dir: dirPath });
     currentDir = res.dir;
+    loadedDir = res.dir;
     currentEntries = res.entries;
     if (res.quickRoots?.length) quickRoots = res.quickRoots;
     renderQuickRoots();
     renderBreadcrumbs(currentDir);
     renderFileList();
-    scheduleSaveState({ lastRootDir: currentDir });
+    if (opts.saveState !== false) {
+      scheduleSaveState({ lastRootDir: currentDir });
+    }
   } catch (err) {
+    pendingDirLoad = dirPath;
     showToast(`打开目录失败：${err instanceof Error ? err.message : String(err)}`);
   }
 }
@@ -936,7 +957,16 @@ async function activateTab(tabId: string) {
   renderTabs();
   renderFileList();
   renderPathDisplay(tab.path || tab.name);
-  void refreshOpenWithForTab(tab);
+  setFallbackOpenDefaultBadge(tab);
+  if (idleOpenWithTimer !== undefined) {
+    window.clearTimeout(idleOpenWithTimer);
+    idleOpenWithTimer = undefined;
+  }
+  const openWithKey = tab.ext.toLowerCase() || '<none>';
+  const hasCachedOpenWith = Boolean(tab.path && openWithCache.has(openWithKey));
+  if (hasCachedOpenWith) {
+    void refreshOpenWithForTab(tab);
+  }
 
   welcomeEl.classList.add('hidden');
   viewerContentEl.classList.remove('hidden');
@@ -995,6 +1025,7 @@ async function activateTab(tabId: string) {
           filePath: tab.path,
           initialSlide: tab.page ?? 1,
           mode: tab.mode,
+          zoomSetting: currentZoom,
           onOutline: renderOutline,
           onSlideChange: (current, total) => {
             tab.page = current;
@@ -1094,6 +1125,7 @@ async function activateTab(tabId: string) {
           filePath: tab.path,
           initialSlide: tab.page ?? 1,
           mode: 'print',
+          zoomSetting: currentZoom,
           legacy: true,
           onOutline: renderOutline,
           onSlideChange: (current, total) => {
@@ -1137,7 +1169,17 @@ async function activateTab(tabId: string) {
     }</div>`;
   }
 
-  void refreshRightWorktreePanel();
+  if (!rightDrawerEl.classList.contains('collapsed')) {
+    void refreshRightWorktreePanel();
+  }
+  if (tab.path && !hasCachedOpenWith) {
+    idleOpenWithTimer = window.setTimeout(() => {
+      idleOpenWithTimer = undefined;
+      if (activeTab()?.id === tab.id) {
+        void refreshOpenWithForTab(tab);
+      }
+    }, 600);
+  }
   persistOpenTabs();
 }
 
@@ -1146,12 +1188,14 @@ function isOfficeKind(kind: string): boolean {
 }
 
 let isSyncingWorktree = false;
+let lastWorktreeSyncAt = 0;
 async function syncActiveWorktreeStatus(opts: { silent?: boolean } = {}) {
-  if (isSyncingWorktree) return;
+  if (isSyncingWorktree || Date.now() - lastWorktreeSyncAt < 1500) return;
   const tab = activeTab();
   if (!tab?.path || tab.isTempDrop || !isOfficeKind(tab.kind)) return;
 
   isSyncingWorktree = true;
+  lastWorktreeSyncAt = Date.now();
   try {
     const res = await mcp.callTool<{ items: WorktreeMeta[] }>('app_get_worktree_status', { path: tab.path });
     // Ensure tab is still active after async call
@@ -1227,22 +1271,39 @@ async function openDiskFile(
     recordRecent?: boolean;
     isTempDrop?: boolean;
     displayName?: string;
+    prefetched?: {
+      file: { path: string; name: string; dir: string; ext: string; kind: string; size: number };
+      worktree?: WorktreeMeta | null;
+      state?: ViewerState;
+    };
   } = {},
 ): Promise<boolean> {
   try {
-    const res = await mcp.callTool<{
-      file: { path: string; name: string; dir: string; ext: string; kind: string; size: number };
-      worktree?: WorktreeMeta | null;
-      state: ViewerState;
-    }>('app_open_file_meta', { path: filePath, recordRecent: opts.recordRecent ?? true });
+    let file: { path: string; name: string; dir: string; ext: string; kind: string; size: number };
+    let worktree: WorktreeMeta | null = null;
+    if (opts.prefetched?.file) {
+      file = opts.prefetched.file;
+      worktree = opts.prefetched.worktree ?? null;
+      if (opts.prefetched.state) {
+        state = opts.prefetched.state;
+        renderHistory();
+      }
+    } else {
+      const res = await mcp.callTool<{
+        file: { path: string; name: string; dir: string; ext: string; kind: string; size: number };
+        worktree?: WorktreeMeta | null;
+        state: ViewerState;
+      }>('app_open_file_meta', { path: filePath, recordRecent: opts.recordRecent ?? true });
+      file = res.file;
+      worktree = res.worktree ?? null;
+      state = res.state;
+      renderHistory();
+    }
 
-    state = res.state;
-    renderHistory();
-
-    const existing = tabs.find((t) => t.path && t.path.toLowerCase() === res.file.path.toLowerCase());
+    const existing = tabs.find((t) => t.path && t.path.toLowerCase() === file.path.toLowerCase());
     if (existing) {
       const prevWt = existing.worktree ?? null;
-      const nextWt = existing.isTempDrop ? null : res.worktree ?? null;
+      const nextWt = existing.isTempDrop ? null : worktree;
       const wtChanged =
         (prevWt?.status ?? 'clean') !== (nextWt?.status ?? 'clean') ||
         prevWt?.updatedAt !== nextWt?.updatedAt ||
@@ -1272,16 +1333,16 @@ async function openDiskFile(
     }
 
     const tab: OpenTab = {
-      id: `disk:${res.file.path}`,
-      path: res.file.path,
-      name: opts.displayName || res.file.name,
-      kind: res.file.kind,
-      ext: res.file.ext,
-      size: res.file.size,
+      id: `disk:${file.path}`,
+      path: file.path,
+      name: opts.displayName || file.name,
+      kind: file.kind,
+      ext: file.ext,
+      size: file.size,
       page: opts.page,
       sheet: opts.sheet,
       mode: 'print',
-      worktree: opts.isTempDrop ? null : res.worktree ?? null,
+      worktree: opts.isTempDrop ? null : worktree,
       isTempDrop: opts.isTempDrop,
     };
     tabs.push(tab);
@@ -1860,6 +1921,13 @@ function wireEvents() {
     if (wasHidden) void openWithMenuShow();
   });
 
+  $('#open-with-split').addEventListener('pointerenter', () => {
+    const tab = activeTab();
+    if (tab?.path && !openWithCache.has(tab.ext.toLowerCase() || '<none>')) {
+      void refreshOpenWithForTab(tab);
+    }
+  });
+
   document.addEventListener('click', closePopovers);
 
   plusMenuEl.querySelectorAll<HTMLButtonElement>('[data-plus]').forEach((btn) => {
@@ -2235,33 +2303,37 @@ async function restoreSessionTabs(removedScopePaths?: string[]): Promise<void> {
   isRestoringSessionTabs = true;
   try {
     const preferredKey = saved.activePath?.toLowerCase() ?? '';
-    for (const entry of saved.tabs) {
-      try {
-        const res = await mcp.callTool<{
-          file: { path: string; name: string; dir: string; ext: string; kind: string; size: number };
-          worktree?: WorktreeMeta | null;
-        }>('app_open_file_meta', { path: entry.path, recordRecent: false });
-        if (tabs.some((t) => t.path && t.path.toLowerCase() === res.file.path.toLowerCase())) {
-          continue;
-        }
-        const tab: OpenTab = {
-          id: `disk:${res.file.path}`,
-          path: res.file.path,
-          name: res.file.name,
-          kind: res.file.kind,
-          ext: res.file.ext,
-          size: res.file.size,
-          sheet: entry.sheet,
-          mode: entry.mode ?? 'print',
-          worktree: res.worktree ?? null,
-        };
-        tabs.push(tab);
-        if (!targetActivateId) targetActivateId = tab.id;
-        if (preferredKey && res.file.path.toLowerCase() === preferredKey) {
-          targetActivateId = tab.id;
-        }
-      } catch {
-        // Ignore individually missing or unreadable files
+    const settled = await Promise.allSettled(
+      saved.tabs.map((entry) =>
+        mcp
+          .callTool<{
+            file: { path: string; name: string; dir: string; ext: string; kind: string; size: number };
+            worktree?: WorktreeMeta | null;
+          }>('app_open_file_meta', { path: entry.path, recordRecent: false })
+          .then((res) => ({ entry, res })),
+      ),
+    );
+    for (const outcome of settled) {
+      if (outcome.status !== 'fulfilled') continue;
+      const { entry, res } = outcome.value;
+      if (tabs.some((t) => t.path && t.path.toLowerCase() === res.file.path.toLowerCase())) {
+        continue;
+      }
+      const tab: OpenTab = {
+        id: `disk:${res.file.path}`,
+        path: res.file.path,
+        name: res.file.name,
+        kind: res.file.kind,
+        ext: res.file.ext,
+        size: res.file.size,
+        sheet: entry.sheet,
+        mode: entry.mode ?? 'print',
+        worktree: res.worktree ?? null,
+      };
+      tabs.push(tab);
+      if (!targetActivateId) targetActivateId = tab.id;
+      if (preferredKey && res.file.path.toLowerCase() === preferredKey) {
+        targetActivateId = tab.id;
       }
     }
     renderTabs();
@@ -2306,14 +2378,44 @@ async function bootstrap() {
         renderHistory();
         syncModeMenuChecks();
       }
+      const file = payload.file as
+        | { path?: string; name?: string; dir?: string; ext?: string; kind?: string; size?: number }
+        | null
+        | undefined;
       if (typeof payload.rootDir === 'string' && payload.rootDir) {
-        await navigateDir(payload.rootDir);
+        currentDir = payload.rootDir;
+        pendingDirLoad = payload.rootDir;
+        renderBreadcrumbs(payload.rootDir);
+        if (!drawerEl.classList.contains('collapsed') || (!file?.path && !mcp.isBridgeRestored())) {
+          void navigateDir(payload.rootDir, { saveState: false });
+        }
       }
-      const file = payload.file as { path?: string } | null | undefined;
       if (file?.path) {
+        const hasFullMeta =
+          typeof file.name === 'string' &&
+          typeof file.dir === 'string' &&
+          typeof file.ext === 'string' &&
+          typeof file.kind === 'string' &&
+          typeof file.size === 'number';
         await openDiskFile(file.path, {
           page: typeof payload.initialPage === 'number' ? payload.initialPage : undefined,
           sheet: typeof payload.initialSheet === 'string' ? payload.initialSheet : undefined,
+          ...(hasFullMeta
+            ? {
+                prefetched: {
+                  file: {
+                    path: file.path,
+                    name: file.name!,
+                    dir: file.dir!,
+                    ext: file.ext!,
+                    kind: file.kind!,
+                    size: file.size!,
+                  },
+                  worktree: (payload.worktree as WorktreeMeta | null | undefined) ?? null,
+                  state: payload.state as ViewerState | undefined,
+                },
+              }
+            : {}),
         });
       } else if (mcp.isBridgeRestored()) {
         const removedScope = Array.isArray(payload.removedScopePaths)

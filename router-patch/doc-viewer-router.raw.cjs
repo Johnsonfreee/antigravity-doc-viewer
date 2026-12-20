@@ -168,6 +168,7 @@
 
   const STYLE_EL_ID = 'ag-doc-viewer-router-css';
   const AUX_PORTAL_ID = 'ag-doc-viewer-aux-portal';
+  const TOAST_PORTAL_ID = 'ag-doc-viewer-toast-portal';
   const ROUTER_TAB_ID = 'agy-doc-viewer__main';
 
   const ROUTER_CSS = [
@@ -180,9 +181,10 @@
     '.ag-doc-viewer-dock-resizer{position:absolute;top:0;left:-3px;bottom:0;width:6px;cursor:ew-resize;z-index:2;background:transparent}',
     '.ag-doc-viewer-dock-resizer:hover{background:rgba(59,130,246,.38)}',
     'html[data-ag-dv-dock-open="1"] body{box-sizing:border-box!important;padding-right:var(--ag-dv-dock-width,480px)!important;overflow-x:hidden!important}',
-    'html[data-ag-dv-dock-open="1"] body>:not(#ag-doc-viewer-aux-portal){max-width:calc(100vw - var(--ag-dv-dock-width,480px))!important}',
+    'html[data-ag-dv-dock-open="1"] body>:not(#ag-doc-viewer-aux-portal):not(#ag-doc-viewer-toast-portal){max-width:calc(100vw - var(--ag-dv-dock-width,480px))!important}',
     'html[data-ag-dv-dock-open="1"] [data-testid="aux-pane-split"]{max-width:calc(100vw - var(--ag-dv-dock-width,480px))!important}',
-    '.ag-doc-viewer-toast{position:fixed;top:48px;right:18px;z-index:2147483640;max-width:min(420px,calc(100vw - 36px));display:flex;align-items:flex-start;gap:10px;padding:10px 12px;border-radius:8px;border:1px solid var(--ag-cs-border-1,var(--border,rgba(148,163,184,.28)));border-left:3px solid #f59e0b;background:var(--ag-cs-tonal-2,var(--card,rgba(20,23,30,.96)));color:var(--foreground,#e2e8f0);box-shadow:0 8px 28px rgba(0,0,0,.32);font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;pointer-events:auto}',
+    '.ag-doc-viewer-toast{position:fixed;top:52px;left:50%;right:auto;transform:translateX(-50%);z-index:2147483647;box-sizing:border-box;max-width:min(420px,calc(100vw - 36px));display:flex;align-items:flex-start;gap:10px;padding:10px 12px;border-radius:8px;border:1px solid var(--ag-cs-border-1,var(--border,rgba(148,163,184,.28)));border-left:3px solid #f59e0b;background:var(--ag-cs-tonal-2,var(--card,rgba(20,23,30,.96)));color:var(--foreground,#e2e8f0);box-shadow:0 8px 28px rgba(0,0,0,.32);font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;pointer-events:auto}',
+    'html[data-ag-dv-dock-open="1"] .ag-doc-viewer-toast{left:calc((100vw - var(--ag-dv-dock-width,480px)) / 2);max-width:min(420px,calc(100vw - var(--ag-dv-dock-width,480px) - 36px))}',
     '.ag-doc-viewer-toast-body{min-width:0;flex:1 1 auto}',
     '.ag-doc-viewer-toast-title{font-size:12.5px;font-weight:600;line-height:1.4;color:var(--foreground,#f8fafc)}',
     '.ag-doc-viewer-toast-path{margin-top:3px;font-size:11px;line-height:1.35;color:var(--muted-foreground,#94a3b8);word-break:break-all;overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}',
@@ -645,6 +647,7 @@
     let destroyed = false;
     let runtimeCache = null;
     let runtimePending = null;
+    let hostBridgeCache = null;
     let cachedWorkspaceRoots = [];
 
     let themeObserver = null;
@@ -657,6 +660,7 @@
     let lastOpenMode = '';
     let lastOpenError = '';
     let activeToastEl = null;
+    let activeToastAnchorEl = null;
     let toastTimer = null;
     let lastNotice = '';
     let cleanEventUnsub = null;
@@ -687,6 +691,19 @@
         p = markOwned(D.createElement('div'));
         p.id = AUX_PORTAL_ID;
         if (p.style) p.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:26;contain:layout style';
+        D.body.appendChild(p);
+      }
+      return p || b;
+    }
+
+    function getToastPortal() {
+      const b = D?.body || D?.documentElement;
+      if (!b) return null;
+      let p = D.getElementById?.(TOAST_PORTAL_ID) || b.querySelector?.(`#${TOAST_PORTAL_ID}`);
+      if (!p && D.body && typeof D.createElement === 'function') {
+        p = markOwned(D.createElement('div'));
+        p.id = TOAST_PORTAL_ID;
+        if (p.style) p.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647';
         D.body.appendChild(p);
       }
       return p || b;
@@ -737,6 +754,15 @@
 
     function discoverHostBridge() {
       if (typeof env.discoverHostBridge === 'function') return env.discoverHostBridge();
+      if (
+        hostBridgeCache &&
+        Date.now() - hostBridgeCache.at < 5000 &&
+        typeof hostBridgeCache.reduxStore?.getState === 'function' &&
+        typeof hostBridgeCache.reduxStore?.dispatch === 'function' &&
+        typeof hostBridgeCache.browserCtx?.openUrlInBrowserPane === 'function'
+      ) {
+        return { browserCtx: hostBridgeCache.browserCtx, reduxStore: hostBridgeCache.reduxStore };
+      }
       let browserCtx = null;
       let reduxStore = null;
       if (!D) return { browserCtx, reduxStore };
@@ -786,6 +812,9 @@
           if (n.sibling) queue.push(n.sibling);
         }
       } catch {}
+      if (browserCtx && reduxStore) {
+        hostBridgeCache = { browserCtx, reduxStore, at: Date.now() };
+      }
       return { browserCtx, reduxStore };
     }
 
@@ -909,6 +938,23 @@
         out.push({ treeId, scope: serializeTreeScope(treeId), pane: sliceObj.homePane });
       }
       return out;
+    }
+
+    function isDocViewerSideTab(tab) {
+      if (!tab || typeof tab !== 'object') return false;
+      if (tab.id === ROUTER_TAB_ID) return true;
+      const rawInputs = tab?.content?.customView?.serializedInputs;
+      if (typeof rawInputs === 'string' && rawInputs.trim()) {
+        try {
+          const parsed = JSON.parse(rawInputs);
+          const urlStr = String(parsed?.initialUrl || parsed?.entryUrl || '');
+          if (urlStr) {
+            const u = new URL(urlStr, 'http://127.0.0.1');
+            return u.pathname === '/viewer' && u.searchParams.has('dv_token');
+          }
+        } catch {}
+      }
+      return false;
     }
 
     function isStaleDocViewerTab(tab, currentRuntime) {
@@ -1141,18 +1187,145 @@
         try { (W?.clearTimeout || clearTimeout)(toastTimer); } catch {}
         toastTimer = null;
       }
+      activeToastAnchorEl = null;
       if (activeToastEl) {
         try { activeToastEl.remove?.(); } catch {}
         activeToastEl = null;
       }
     }
 
-    function showRouterToast(titleText, detailPath) {
+    function readValidRect(node, minW = 120, minH = 40) {
+      if (!node || typeof node.getBoundingClientRect !== 'function') return null;
+      try {
+        const r = node.getBoundingClientRect();
+        if (!r) return null;
+        const left = Number(r.left);
+        const top = Number(r.top);
+        const width = Number(r.width ?? (Number(r.right) - left));
+        const height = Number(r.height ?? (Number(r.bottom) - top));
+        const right = Number(r.right ?? (left + width));
+        const bottom = Number(r.bottom ?? (top + height));
+        if (
+          !Number.isFinite(left) ||
+          !Number.isFinite(top) ||
+          !Number.isFinite(width) ||
+          !Number.isFinite(height) ||
+          !Number.isFinite(right) ||
+          !Number.isFinite(bottom)
+        ) {
+          return null;
+        }
+        if (width < minW || height < minH) return null;
+        return { left, top, right, bottom, width, height };
+      } catch {
+        return null;
+      }
+    }
+
+    function resolveConversationToastBounds(anchorEl) {
+      if (!D) return null;
+      let container = null;
+      let rect = null;
+      let isComposer = false;
+
+      const tryCandidate = (node, minW, minH, composerFlag = false) => {
+        if (!node || rect) return;
+        const r = readValidRect(node, minW, minH);
+        if (r) {
+          container = node;
+          rect = r;
+          isComposer = composerFlag;
+        }
+      };
+
+      if (anchorEl) {
+        tryCandidate(findClosest(anchorEl, '[data-testid="conversation-view"]'), 120, 80);
+        tryCandidate(findClosest(anchorEl, CONVERSATION_ROOT_SELECTOR), 120, 80);
+      }
+      tryCandidate(D.querySelector?.('[data-testid="conversation-view"]'), 120, 80);
+      tryCandidate(D.querySelector?.(CONVERSATION_ROOT_SELECTOR), 120, 80);
+      tryCandidate(D.querySelector?.('[data-testid="agent-input-box"]'), 120, 24, true);
+
+      if (!rect && anchorEl) {
+        const mainCand = findClosest(anchorEl, '[data-cascade-id], main, [role="main"]');
+        if (
+          mainCand &&
+          !mainCand.matches?.('[data-testid="aux-pane-split"]') &&
+          !findExcludedRegion(mainCand) &&
+          !findClosest(mainCand, 'aside')
+        ) {
+          tryCandidate(mainCand, 120, 80);
+        }
+      }
+
+      if (!container || !rect) return null;
+
+      const vw = Number(W?.innerWidth || D?.documentElement?.clientWidth || 0);
+      const vh = Number(W?.innerHeight || D?.documentElement?.clientHeight || 0);
+      let left = rect.left;
+      let right = rect.right;
+      if (vw > 0) {
+        left = Math.max(0, left);
+        right = Math.min(vw, right);
+        if (dockWidth > 0) {
+          right = Math.min(right, vw - dockWidth);
+        }
+      }
+
+      if (!isComposer) {
+        const composer =
+          container.querySelector?.('[data-testid="agent-input-box"]') ||
+          D.querySelector?.('[data-testid="agent-input-box"]');
+        const cRect = readValidRect(composer, 120, 24);
+        if (cRect && cRect.left >= left - 4 && cRect.right <= right + 4) {
+          const leftGap = Math.max(0, cRect.left - left);
+          const rightGap = Math.max(0, right - cRect.right);
+          if (rightGap > Math.max(220, leftGap + 180)) {
+            right = Math.min(right, cRect.right + Math.max(16, Math.min(leftGap, 80)));
+          }
+        }
+      }
+
+      const width = right - left;
+      if (!Number.isFinite(width) || width < 160) return null;
+
+      const padX = width >= 260 ? 16 : 8;
+      const maxWidth = Math.max(160, Math.min(420, Math.floor(width - padX * 2)));
+      const centerX = Math.round(left + width / 2);
+      const rawTop = isComposer ? 52 : Math.max(rect.top, 0) + 12;
+      const top = Math.round(vh > 0 ? Math.min(Math.max(rawTop, 48), Math.max(48, vh - 120)) : Math.max(rawTop, 48));
+      return { centerX, top, maxWidth, left, right };
+    }
+
+    function positionRouterToast(toastEl, anchorEl) {
+      if (!toastEl) return;
+      const bounds = resolveConversationToastBounds(anchorEl);
+      if (bounds && toastEl.style) {
+        toastEl.style.left = `${bounds.centerX}px`;
+        toastEl.style.right = 'auto';
+        toastEl.style.top = `${bounds.top}px`;
+        toastEl.style.transform = 'translateX(-50%)';
+        toastEl.style.maxWidth = `${bounds.maxWidth}px`;
+        toastEl.setAttribute('data-toast-region', 'conversation');
+      } else {
+        if (toastEl.style) {
+          toastEl.style.left = '';
+          toastEl.style.right = '';
+          toastEl.style.top = '';
+          toastEl.style.transform = '';
+          toastEl.style.maxWidth = '';
+        }
+        toastEl.setAttribute('data-toast-region', 'viewport-fallback');
+      }
+    }
+
+    function showRouterToast(titleText, detailPath, anchorEl = null) {
       lastNotice = detailPath ? `${titleText}：${detailPath}` : String(titleText || '');
       hideRouterToast();
       ensureStyleInjected();
-      const portal = getAuxPortal();
+      const portal = getToastPortal();
       if (!portal || !D || typeof D.createElement !== 'function') return;
+      activeToastAnchorEl = anchorEl || null;
 
       const toast = markOwned(D.createElement('div'));
       toast.className = 'ag-doc-viewer-toast';
@@ -1186,6 +1359,7 @@
       toast.appendChild(body);
       toast.appendChild(closeBtn);
       portal.appendChild(toast);
+      positionRouterToast(toast, activeToastAnchorEl);
       activeToastEl = toast;
 
       try {
@@ -1439,6 +1613,8 @@
       let diagTabPresent = false;
       let diagBrowserOpened = false;
       let diagLiveDelivered = false;
+      let diagHadExisting = false;
+      let diagPushClients = -1;
       let diagTreeId = null;
       const emitOpenResult = () => {
         emitDiag({
@@ -1453,6 +1629,8 @@
           tabPresent: diagTabPresent,
           browserOpened: diagBrowserOpened,
           liveDelivered: diagLiveDelivered,
+          hadExisting: diagHadExisting,
+          pushClients: diagPushClients,
           treeId: diagTreeId,
           hasDock: Boolean(dockedSidebar?.layer?.isConnected),
           dockWidth,
@@ -1471,7 +1649,7 @@
           const displayPath = resolved.filePath || parseFileUriToPath(rawRef).filePath || String(rawRef || '');
           lastOpenMode = 'failed';
           lastOpenError = 'file_not_found';
-          showRouterToast('对应文件已被删除或者移动至其他目录', displayPath);
+          showRouterToast('对应文件已被删除或者移动至其他目录', displayPath, opts.clickedEl);
           emitOpenResult();
           return false;
         }
@@ -1524,13 +1702,15 @@
           if (hasV2 || hasV1) {
             const beforeSlice = hasV2 ? st.sidePanelV2 : st.sidePanel;
             const pane = getSidePanelPaneSlice(beforeSlice, treeId);
-            const existing = pane?.tabs?.find((t) => t.id === ROUTER_TAB_ID);
+            const existing = pane?.tabs?.find((t) => isDocViewerSideTab(t));
+            const existingTabId = existing?.id || ROUTER_TAB_ID;
+            diagHadExisting = Boolean(existing);
             const bridge = getBridgeApi();
             if (existing) {
               openHostSidePanel(reduxStore, hasV2, st, treeId);
               reduxStore.dispatch({
                 type: hasV2 ? 'sidePanelV2/setActiveTab' : 'sidePanel/setActiveTab',
-                payload: hasV2 ? { panelScope: treeId, treeId, tabId: ROUTER_TAB_ID } : { treeId, tabId: ROUTER_TAB_ID },
+                payload: hasV2 ? { panelScope: treeId, treeId, tabId: existingTabId } : { treeId, tabId: existingTabId },
               });
               let pushRes = null;
               if (bridge && typeof bridge.openInViewer === 'function') {
@@ -1547,6 +1727,7 @@
                   pushRes = null;
                 }
               }
+              diagPushClients = Number.isFinite(pushRes?.clients) ? pushRes.clients : -1;
               if (pushRes?.delivered) {
                 diagTabPresent = true;
                 diagLiveDelivered = true;
@@ -1555,7 +1736,7 @@
                 lastOpenMode = 'redux';
                 lastOpenError = '';
                 if (typeof env.onOpenViewer === 'function') {
-                  env.onOpenViewer({ url: viewerUrl, filePath: resolved.filePath, title, tabId: ROUTER_TAB_ID, rt });
+                  env.onOpenViewer({ url: viewerUrl, filePath: resolved.filePath, title, tabId: existingTabId, rt });
                 }
                 emitOpenResult();
                 return true;
@@ -1567,22 +1748,22 @@
             }
             const serializedInputs = JSON.stringify({
               ...curInp,
-              tabId: ROUTER_TAB_ID,
+              tabId: existingTabId,
               initialUrl: viewerUrl,
               entryUrl: viewerUrl,
               pageTitle: title,
             });
             openHostSidePanel(reduxStore, hasV2, st, treeId);
-            dispatchBrowserContent(reduxStore, hasV2, treeId, ROUTER_TAB_ID, serializedInputs);
+            dispatchBrowserContent(reduxStore, hasV2, treeId, existingTabId, serializedInputs);
             reduxStore.dispatch({
               type: hasV2 ? 'sidePanelV2/setActiveTab' : 'sidePanel/setActiveTab',
-              payload: hasV2 ? { panelScope: treeId, treeId, tabId: ROUTER_TAB_ID } : { treeId, tabId: ROUTER_TAB_ID },
+              payload: hasV2 ? { panelScope: treeId, treeId, tabId: existingTabId } : { treeId, tabId: existingTabId },
             });
             let browserRes;
             const hasBrowserOpener = typeof browserCtx?.openUrlInBrowserPane === 'function';
             if (hasBrowserOpener) {
               try {
-                browserRes = browserCtx.openUrlInBrowserPane(viewerUrl, { preferredTabId: ROUTER_TAB_ID, targetTreeId: treeId });
+                browserRes = browserCtx.openUrlInBrowserPane(viewerUrl, { preferredTabId: existingTabId, targetTreeId: treeId });
                 if (browserRes && typeof browserRes.then === 'function') {
                   browserRes = await browserRes;
                 }
@@ -1593,7 +1774,7 @@
             const afterSt = reduxStore.getState?.() || {};
             const afterSlice = hasV2 ? afterSt.sidePanelV2 : afterSt.sidePanel;
             const afterPane = getSidePanelPaneSlice(afterSlice, treeId);
-            const tabPresent = Boolean(afterPane?.tabs?.some?.((t) => t.id === ROUTER_TAB_ID));
+            const tabPresent = Boolean(afterPane?.tabs?.some?.((t) => t.id === existingTabId || isDocViewerSideTab(t)));
             const browserOpened = hasBrowserOpener && browserRes !== false;
             diagTabPresent = tabPresent;
             diagBrowserOpened = browserOpened;
@@ -1915,10 +2096,6 @@
       return { hit: null, reason: 'no_target_extracted', matchedRule: '', el };
     }
 
-    function extractClickedDocTarget(ev) {
-      return inspectClickedDocTarget(ev).hit;
-    }
-
     function onWinClickCapture(ev) {
       if (destroyed || ev.button !== 0 || ev.defaultPrevented || ev.altKey || ev.shiftKey) return;
       if (isRemoteWindow(W, D)) return;
@@ -1994,6 +2171,9 @@
       if (dockedSidebar && dockedSidebar.layer?.isConnected) {
         applyDockedLayout(preferredDockWidth || dockWidth);
       }
+      if (activeToastEl && activeToastEl.isConnected) {
+        positionRouterToast(activeToastEl, activeToastAnchorEl);
+      }
     }
 
     function mount() {
@@ -2052,6 +2232,7 @@
     function destroy() {
       destroyed = true;
       mounted = false;
+      hostBridgeCache = null;
       if (themeObserver) { try { themeObserver.disconnect(); } catch {} themeObserver = null; }
       if (cleanEventUnsub) { try { cleanEventUnsub(); } catch {} cleanEventUnsub = null; }
       while (startupPolicyTimers.length > 0) {
@@ -2069,6 +2250,7 @@
 
       try { D?.getElementById?.(STYLE_EL_ID)?.remove?.(); } catch {}
       try { D?.getElementById?.(AUX_PORTAL_ID)?.remove?.(); } catch {}
+      try { D?.getElementById?.(TOAST_PORTAL_ID)?.remove?.(); } catch {}
     }
 
     return {

@@ -1,10 +1,102 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { Marked, Renderer } from 'marked';
-import hljs from 'highlight.js';
-import mammoth from 'mammoth';
-import * as XLSX from 'xlsx';
+import type { Marked, Renderer } from 'marked';
+import type { HLJSApi, LanguageFn } from 'highlight.js';
+import type * as XLSXTypes from 'xlsx';
 import { resolveInputPath } from './files.js';
+
+let hljsPromise: Promise<HLJSApi> | null = null;
+async function getHljs(): Promise<HLJSApi> {
+  if (!hljsPromise) {
+    hljsPromise = (async () => {
+      const coreMod = (await import('highlight.js/lib/core')) as unknown as {
+        default?: HLJSApi;
+        registerLanguage?: HLJSApi['registerLanguage'];
+      };
+      const hljs = (coreMod.registerLanguage ? coreMod : coreMod.default!) as HLJSApi;
+      const unwrap = (m: unknown): LanguageFn => {
+        const obj = m as { default?: LanguageFn };
+        return (typeof obj === 'function' ? obj : obj.default!) as LanguageFn;
+      };
+      const langLoaders: Array<[string, () => Promise<unknown>]> = [
+        ['typescript', () => import('highlight.js/lib/languages/typescript')],
+        ['javascript', () => import('highlight.js/lib/languages/javascript')],
+        ['python', () => import('highlight.js/lib/languages/python')],
+        ['rust', () => import('highlight.js/lib/languages/rust')],
+        ['go', () => import('highlight.js/lib/languages/go')],
+        ['java', () => import('highlight.js/lib/languages/java')],
+        ['kotlin', () => import('highlight.js/lib/languages/kotlin')],
+        ['c', () => import('highlight.js/lib/languages/c')],
+        ['cpp', () => import('highlight.js/lib/languages/cpp')],
+        ['csharp', () => import('highlight.js/lib/languages/csharp')],
+        ['ruby', () => import('highlight.js/lib/languages/ruby')],
+        ['php', () => import('highlight.js/lib/languages/php')],
+        ['bash', () => import('highlight.js/lib/languages/bash')],
+        ['powershell', () => import('highlight.js/lib/languages/powershell')],
+        ['dos', () => import('highlight.js/lib/languages/dos')],
+        ['sql', () => import('highlight.js/lib/languages/sql')],
+        ['css', () => import('highlight.js/lib/languages/css')],
+        ['scss', () => import('highlight.js/lib/languages/scss')],
+        ['less', () => import('highlight.js/lib/languages/less')],
+        ['xml', () => import('highlight.js/lib/languages/xml')],
+        ['json', () => import('highlight.js/lib/languages/json')],
+        ['yaml', () => import('highlight.js/lib/languages/yaml')],
+        ['ini', () => import('highlight.js/lib/languages/ini')],
+        ['markdown', () => import('highlight.js/lib/languages/markdown')],
+        ['diff', () => import('highlight.js/lib/languages/diff')],
+        ['plaintext', () => import('highlight.js/lib/languages/plaintext')],
+        ['dockerfile', () => import('highlight.js/lib/languages/dockerfile')],
+        ['makefile', () => import('highlight.js/lib/languages/makefile')],
+        ['shell', () => import('highlight.js/lib/languages/shell')],
+      ];
+      const loaded = await Promise.all(
+        langLoaders.map(async ([name, loader]) => [name, unwrap(await loader())] as const),
+      );
+      for (const [name, fn] of loaded) {
+        hljs.registerLanguage(name, fn);
+      }
+      return hljs;
+    })();
+  }
+  return hljsPromise;
+}
+
+let markedPromise: Promise<Marked> | null = null;
+async function getMarkedInstance(): Promise<Marked> {
+  if (!markedPromise) {
+    markedPromise = (async () => {
+      const [{ Marked: MarkedCtor, Renderer: RendererCtor }, hljs] = await Promise.all([
+        import('marked'),
+        getHljs(),
+      ]);
+      const renderer = new (RendererCtor as typeof Renderer)();
+      renderer.code = ({ text, lang }) => {
+        const cleanLang = (lang || '').trim().split(/\s+/)[0].toLowerCase();
+        let highlighted: string;
+        if (cleanLang && hljs.getLanguage(cleanLang)) {
+          highlighted = hljs.highlight(text, { language: cleanLang, ignoreIllegals: true }).value;
+        } else {
+          highlighted = escapeHtml(text);
+        }
+        const langLabel = cleanLang ? `<span class="code-lang">${escapeHtml(cleanLang)}</span>` : '';
+        return `<pre class="hljs-block">${langLabel}<code class="hljs language-${escapeHtml(cleanLang || 'plaintext')}">${highlighted}</code></pre>`;
+      };
+      return new (MarkedCtor as typeof Marked)({ gfm: true, breaks: false, renderer });
+    })();
+  }
+  return markedPromise;
+}
+
+let xlsxPromise: Promise<typeof XLSXTypes> | null = null;
+async function getXlsx(): Promise<typeof XLSXTypes> {
+  if (!xlsxPromise) {
+    xlsxPromise = import('xlsx').then((mod) => {
+      const m = mod as unknown as typeof XLSXTypes & { default?: typeof XLSXTypes };
+      return typeof m.read === 'function' ? m : (m.default ?? m);
+    });
+  }
+  return xlsxPromise;
+}
 
 export interface TocItem {
   id: string;
@@ -186,30 +278,13 @@ async function inlineLocalImages(
   return out;
 }
 
-function buildMarkdownInstance(): Marked {
-  const renderer = new Renderer();
-  renderer.code = ({ text, lang }) => {
-    const cleanLang = (lang || '').trim().split(/\s+/)[0].toLowerCase();
-    let highlighted: string;
-    if (cleanLang && hljs.getLanguage(cleanLang)) {
-      highlighted = hljs.highlight(text, { language: cleanLang, ignoreIllegals: true }).value;
-    } else {
-      highlighted = escapeHtml(text);
-    }
-    const langLabel = cleanLang ? `<span class="code-lang">${escapeHtml(cleanLang)}</span>` : '';
-    return `<pre class="hljs-block">${langLabel}<code class="hljs language-${escapeHtml(cleanLang || 'plaintext')}">${highlighted}</code></pre>`;
-  };
-  return new Marked({ gfm: true, breaks: false, renderer });
-}
-
-const markedInstance = buildMarkdownInstance();
-
 export async function renderMarkdown(rawPath: string): Promise<{
   html: string;
   toc: TocItem[];
   truncated: boolean;
   totalBytes: number;
 }> {
+  const markedInstance = await getMarkedInstance();
   const filePath = resolveInputPath(rawPath);
   const stat = await fs.stat(filePath);
   const maxBytes = 5 * 1024 * 1024;
@@ -235,54 +310,6 @@ export async function renderMarkdown(rawPath: string): Promise<{
   const clean = sanitizeHtml(inlined);
   const { html, toc } = extractTocAndAddIds(clean);
   return { html, toc, truncated, totalBytes: stat.size };
-}
-
-function makeOmittedImagePlaceholder(label: string): string {
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="44" viewBox="0 0 320 44"><rect width="320" height="44" rx="6" fill="#f3f4f6" stroke="#d1d5db"/><text x="16" y="27" font-family="system-ui,sans-serif" font-size="12" fill="#4b5563">${escapeHtml(label)}</text></svg>`;
-  return `data:image/svg+xml;base64,${Buffer.from(svg, 'utf-8').toString('base64')}`;
-}
-
-export async function renderDocx(rawPath: string): Promise<{
-  html: string;
-  toc: TocItem[];
-  warnings: string[];
-  wordCount: number;
-  omittedImages: number;
-}> {
-  const filePath = resolveInputPath(rawPath);
-  let remainingImageBudget = 450 * 1024;
-  const maxSingleImage = 220 * 1024;
-  let omittedImages = 0;
-
-  const result = await mammoth.convertToHtml(
-    { path: filePath },
-    {
-      convertImage: mammoth.images.imgElement(async (image) => {
-        const buffer = await image.read();
-        const byteLen = buffer.byteLength;
-        if (byteLen <= maxSingleImage && byteLen <= remainingImageBudget) {
-          remainingImageBudget -= byteLen;
-          return {
-            src: `data:${image.contentType};base64,${buffer.toString('base64')}`,
-          };
-        }
-        omittedImages += 1;
-        const sizeKb = Math.round(byteLen / 1024);
-        return {
-          src: makeOmittedImagePlaceholder(`Image omitted (${sizeKb} KB > payload budget)`),
-          alt: `Image omitted (${sizeKb} KB)`,
-        };
-      }),
-    },
-  );
-
-  const clean = sanitizeHtml(result.value);
-  const { html, toc } = extractTocAndAddIds(clean);
-  const plainText = stripTags(html);
-  const wordCount = plainText ? plainText.split(/\s+/).length : 0;
-  const warnings = result.messages.map((m) => m.message).slice(0, 20);
-
-  return { html, toc, warnings, wordCount, omittedImages };
 }
 
 function indexToColName(idx: number): string {
@@ -317,10 +344,11 @@ export async function renderSpreadsheet(
   pageSize: number;
   totalPages: number;
 }> {
+  const XLSX = await getXlsx();
   const filePath = resolveInputPath(rawPath);
   const ext = path.extname(filePath).toLowerCase();
 
-  let workbook: XLSX.WorkBook;
+  let workbook: XLSXTypes.WorkBook;
   if (ext === '.csv' || ext === '.tsv') {
     let text = options.bufferOverride
       ? options.bufferOverride.toString('utf-8')
@@ -415,7 +443,7 @@ export async function renderSpreadsheet(
   for (const row of rows) {
     for (let c = 0; c < totalCols; c++) {
       const addr = XLSX.utils.encode_cell({ r: row.rowNumber - 1, c });
-      const cellObj = sheet[addr] as XLSX.CellObject | undefined;
+      const cellObj = sheet[addr] as XLSXTypes.CellObject | undefined;
       if (cellObj?.f) {
         formulas[addr] = `=${cellObj.f}`;
       }
@@ -658,7 +686,7 @@ export async function renderHtmlFile(rawPath: string): Promise<{
   const sourceLimit = 100 * 1024;
   const sourceTruncated = raw.length > sourceLimit;
   const sourceSlice = sourceTruncated ? raw.slice(0, sourceLimit) : raw;
-  const sourceHtml = hljs.highlight(sourceSlice, { language: 'xml', ignoreIllegals: true }).value;
+  const sourceHtml = (await getHljs()).highlight(sourceSlice, { language: 'xml', ignoreIllegals: true }).value;
 
   const plainText = stripTags(cleaned.replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')).slice(0, 8000);
 
@@ -710,6 +738,7 @@ export async function renderTextFile(
   const mappedLang = EXT_LANG_MAP[ext];
   const rawSlice = slice.join('\n');
 
+  const hljs = await getHljs();
   let language = mappedLang || 'plaintext';
   let highlightedText: string;
   if (mappedLang && hljs.getLanguage(mappedLang)) {

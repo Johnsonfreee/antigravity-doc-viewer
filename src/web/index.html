@@ -129,10 +129,10 @@
       <button class="menu-item" id="menu-bookmark"><span>收藏 / 取消收藏当前文件</span></button>
       <div class="menu-sep"></div>
       <div class="menu-section-label">重启后失效标签处理</div>
-      <button class="menu-item" data-restart-behavior="restore" id="menu-restart-restore">
+      <button class="menu-item" data-restart-behavior="restore">
         <span>重启时恢复上次文档</span><span class="menu-check">✓</span>
       </button>
-      <button class="menu-item" data-restart-behavior="clean" id="menu-restart-clean">
+      <button class="menu-item" data-restart-behavior="clean">
         <span>启动自动清理失效标签</span><span class="menu-check">✓</span>
       </button>
     </div>
@@ -237,7 +237,7 @@
 
         <!-- Hover-Revealed Bottom Floating Capsule (only appears when pointer enters bottom area) -->
         <div id="stage-float-bar" class="stage-float-bar hidden" aria-label="文档快捷控制栏">
-          <div id="float-nav-group" class="float-group">
+          <div class="float-group">
             <button id="float-prev" class="float-btn" title="上一页 / 上一张">◀</button>
             <span id="float-info" class="float-info">第 1 / 1 页</span>
             <button id="float-next" class="float-btn" title="下一页 / 下一张">▶</button>

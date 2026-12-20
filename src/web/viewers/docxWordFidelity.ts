@@ -488,6 +488,7 @@ export function applyWordFidelityStyles(host: HTMLElement, injectedCss: string):
  *   from table cell padding.
  */
 function calibrateRenderedLayout(host: HTMLElement): void {
+  const paraUpdates: Array<{ p: HTMLElement; max: number }> = [];
   host.querySelectorAll<HTMLElement>('p').forEach((p) => {
     if (!p.style.lineHeight.endsWith('pt')) return;
     let max = 0;
@@ -503,23 +504,36 @@ function calibrateRenderedLayout(host: HTMLElement): void {
       const fs = parseFloat(getComputedStyle(s).fontSize);
       if (fs > max) max = fs;
     });
-    if (max > 0) p.style.fontSize = `${max}px`;
+    if (max > 0) paraUpdates.push({ p, max });
   });
+  for (const { p, max } of paraUpdates) {
+    p.style.fontSize = `${max}px`;
+  }
 
+  const cellUpdates: Array<{ td: HTMLElement; paddingLeft?: string; paddingRight?: string }> = [];
   host.querySelectorAll<HTMLElement>('td, th').forEach((td) => {
     const cs = getComputedStyle(td);
     const bl = parseFloat(cs.borderLeftWidth) || 0;
     const br = parseFloat(cs.borderRightWidth) || 0;
-    if (bl > 0) td.style.paddingLeft = `${Math.max(0, (parseFloat(cs.paddingLeft) || 0) - Math.min(bl, 1.5))}px`;
-    if (br > 0) td.style.paddingRight = `${Math.max(0, (parseFloat(cs.paddingRight) || 0) - Math.min(br, 1.5))}px`;
+    if (bl > 0 || br > 0) {
+      cellUpdates.push({
+        td,
+        ...(bl > 0 ? { paddingLeft: `${Math.max(0, (parseFloat(cs.paddingLeft) || 0) - Math.min(bl, 1.5))}px` } : {}),
+        ...(br > 0 ? { paddingRight: `${Math.max(0, (parseFloat(cs.paddingRight) || 0) - Math.min(br, 1.5))}px` } : {}),
+      });
+    }
   });
+  for (const u of cellUpdates) {
+    if (u.paddingLeft !== undefined) u.td.style.paddingLeft = u.paddingLeft;
+    if (u.paddingRight !== undefined) u.td.style.paddingRight = u.paddingRight;
+  }
 }
 
 /**
  * Forces the browser to load the local() East-Asian space fonts and waits (bounded) until they are
  * usable, so pagination measures real glyph metrics.
  */
-export async function waitForWordFidelityFonts(injectedCss: string, timeoutMs = 1500): Promise<void> {
+export async function waitForWordFidelityFonts(injectedCss: string, timeoutMs = 250): Promise<void> {
   const fonts = document.fonts;
   if (!fonts || !injectedCss) return;
   const ids = Array.from(new Set(Array.from(injectedCss.matchAll(/font-family: '(__docx-ea-sp-\d+)'/g)).map((m) => m[1])));

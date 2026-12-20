@@ -1,7 +1,9 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import * as pdfjsWorker from 'pdfjs-dist/build/pdf.worker.mjs';
-import type { ViewerMcpClient } from '../mcpClient';
+import { base64ToUint8Array, type ViewerMcpClient } from '../mcpClient';
 import { pickCurrentPdfPage } from './pdfPageTracker';
+
+export { base64ToUint8Array };
 
 (globalThis as unknown as { pdfjsWorker: unknown }).pdfjsWorker = pdfjsWorker;
 
@@ -35,15 +37,6 @@ export interface PdfController {
   getCurrentPage: () => number;
   getTotalPages: () => number;
   destroy: () => void;
-}
-
-export function base64ToUint8Array(base64: string): Uint8Array {
-  const bin = atob(base64);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) {
-    bytes[i] = bin.charCodeAt(i);
-  }
-  return bytes;
 }
 
 const cmapCache = new Map<string, Promise<Uint8Array>>();
@@ -97,42 +90,13 @@ async function loadPdfBytes(
   onProgress: (loaded: number, total: number) => void,
   signal: AbortSignal,
 ): Promise<Uint8Array> {
-  const chunkBytes = 384 * 1024;
-  const parts: Uint8Array[] = [];
-  let offset = 0;
-  let totalSize = expectedSize;
-
-  while (true) {
-    if (signal.aborted) {
-      throw new Error('Cancelled');
-    }
-    const chunk = await mcp.callTool<{
-      base64: string;
-      offset: number;
-      bytesRead: number;
-      totalSize: number;
-      eof: boolean;
-    }>('app_read_file_chunk', {
-      path: filePath,
-      offset,
-      length: chunkBytes,
-    });
-    totalSize = chunk.totalSize;
-    if (chunk.bytesRead > 0) {
-      parts.push(base64ToUint8Array(chunk.base64));
-      offset += chunk.bytesRead;
-      onProgress(offset, totalSize);
-    }
-    if (chunk.eof || chunk.bytesRead === 0) break;
-  }
-
-  const combined = new Uint8Array(offset);
-  let pos = 0;
-  for (const part of parts) {
-    combined.set(part, pos);
-    pos += part.byteLength;
-  }
-  return combined;
+  const res = await mcp.readBinaryFile(filePath, {
+    useDraft: true,
+    totalBytes: expectedSize,
+    onProgress,
+    signal,
+  });
+  return res.bytes;
 }
 
 export async function mountPdfViewer(opts: PdfMountOptions): Promise<PdfController> {
