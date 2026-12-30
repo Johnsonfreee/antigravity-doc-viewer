@@ -290,7 +290,7 @@ export async function mountDocxOfficeViewer(opts: DocxMountOptions): Promise<Doc
       experimental: true,
       ignoreLastRenderedPageBreak: false,
     });
-    applyWordFidelityStyles(host, fidelity.injectedCss);
+    applyWordFidelityStyles(host, fidelity.injectedCss, fidelity.layoutMeta);
     await waitForWordFidelityFonts(fidelity.injectedCss);
     if (destroyed) return;
 

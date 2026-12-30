@@ -15,11 +15,40 @@ import JSZip from 'jszip';
 const W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
 const M_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/math';
 
+export interface FloatingTableSpec {
+  tblpXSpec?: string;
+  tblpX?: number;
+  tblpY?: number;
+  horzAnchor: string;
+  vertAnchor: string;
+  leftFromTextDxa: number;
+  rightFromTextDxa: number;
+  topFromTextDxa: number;
+  bottomFromTextDxa: number;
+  pgMarTopDxa: number;
+  pgMarLeftDxa: number;
+  pgMarRightDxa: number;
+  isAtSectionStart: boolean;
+  pageParity: 'odd' | 'even';
+}
+
+export interface TableLayoutFix {
+  fixedLayout: boolean;
+  floating?: FloatingTableSpec;
+}
+
+export interface WordFidelityLayoutMeta {
+  className: string;
+  tables: TableLayoutFix[];
+}
+
 export interface WordFidelityResult {
   /** Preprocessed .docx zip bytes ready for docx-preview renderAsync */
   buffer: ArrayBuffer;
   /** CSS injected after docx-preview rendered (theme vars, EA space @font-face, letter-spacing...) */
   injectedCss: string;
+  /** DOM layout metadata applied immediately after docx-preview renders */
+  layoutMeta?: WordFidelityLayoutMeta;
 }
 
 /* ------------------------------------------------------------------ */
@@ -469,7 +498,47 @@ export async function preprocessDocxForWordFidelity(
   }
 }
 
-export function applyWordFidelityStyles(host: HTMLElement, injectedCss: string): void {
+interface SectionPageMetrics {
+  topDxa: number;
+  leftDxa: number;
+  rightDxa: number;
+}
+
+function parsePageMargins(sectPr: Element | null): SectionPageMetrics {
+  const pgMar = kid(sectPr, 'pgMar');
+  return {
+    topDxa: intAttr(pgMar, 'top') ?? 1440,
+    leftDxa: intAttr(pgMar, 'left') ?? 1440,
+    rightDxa: intAttr(pgMar, 'right') ?? 1440,
+  };
+}
+
+function fixDefaultStyleSelectors(cssText: string, className: string): string {
+  // docx-preview renders default-style sub-rules as `.docx p, p.docx_a span` instead of
+  // `.docx p span, p.docx_a span`, leaking span font-size/min-height onto `.docx p` (which
+  // collapses empty paragraphs below their exact line-height) and table td padding onto `<table>`.
+  const escaped = className.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(
+    `((?:^|})\\s*)\\.${escaped}\\s+([a-zA-Z0-9_-]+),\\s*(\\2\\.[^\\s,{]+\\s+([^,{]+))(?=\\s*\\{)`,
+    'g',
+  );
+  return cssText.replace(re, (_m, lead: string, target: string, fullSub: string, desc: string) => {
+    return `${lead}.${className} ${target} ${desc.trim()}, ${fullSub}`;
+  });
+}
+
+export function applyWordFidelityStyles(
+  host: HTMLElement,
+  injectedCss: string,
+  layoutMeta?: WordFidelityLayoutMeta,
+): void {
+  const className = layoutMeta?.className || 'docx';
+  host.querySelectorAll('style:not([data-docx-word-fidelity])').forEach((styleEl) => {
+    const raw = styleEl.textContent || '';
+    const fixed = fixDefaultStyleSelectors(raw, className);
+    if (fixed !== raw) styleEl.textContent = fixed;
+  });
+
   host.querySelectorAll('style[data-docx-word-fidelity]').forEach((n) => n.remove());
   if (injectedCss) {
     const style = document.createElement('style');
@@ -477,20 +546,75 @@ export function applyWordFidelityStyles(host: HTMLElement, injectedCss: string):
     style.textContent = injectedCss;
     host.appendChild(style);
   }
-  calibrateRenderedLayout(host);
+  calibrateRenderedLayout(host, layoutMeta);
 }
 
 /**
  * Calibrates DOM layout details that cannot be represented in OOXML-to-CSS preprocessing:
+ * - Applies OOXML tblpPr floating-table alignment/offsets and tblLayout="fixed" (docx-preview
+ *   hardcodes `float: left` and reads `w:val` instead of `w:type` for `tblLayout`).
+ * - Clears inherited exact `min-height` on paragraphs whose inline `line-height` is a unitless
+ *   `auto` multiplier so compact cells/TOC lines are not inflated by Normal style's exact height.
  * - Syncs paragraph fontSize with its largest text run when exact pt line-height is set so
  *   the smaller paragraph strut does not shift baselines or inflate line boxes.
  * - Restores horizontal text space lost when CSS border-collapse subtracts half-border widths
  *   from table cell padding.
  */
-function calibrateRenderedLayout(host: HTMLElement): void {
-  const paraUpdates: Array<{ p: HTMLElement; max: number }> = [];
+function calibrateRenderedLayout(host: HTMLElement, layoutMeta?: WordFidelityLayoutMeta): void {
+  if (layoutMeta?.tables.length) {
+    const topTables = Array.from(host.querySelectorAll<HTMLTableElement>('section > article table')).filter(
+      (t) => !t.parentElement?.closest('table'),
+    );
+    const count = Math.min(topTables.length, layoutMeta.tables.length);
+    for (let i = 0; i < count; i++) {
+      const table = topTables[i];
+      const fix = layoutMeta.tables[i];
+      if (fix.fixedLayout) {
+        table.style.tableLayout = 'fixed';
+      }
+      const fl = fix.floating;
+      if (!fl) continue;
+
+      let spec = fl.tblpXSpec;
+      if (spec === 'outside') spec = fl.pageParity === 'odd' ? 'right' : 'left';
+      else if (spec === 'inside') spec = fl.pageParity === 'odd' ? 'left' : 'right';
+
+      if (spec === 'right') {
+        table.style.cssFloat = 'right';
+        table.style.marginLeft = `${(fl.leftFromTextDxa / 20).toFixed(2)}pt`;
+        table.style.marginRight = fl.horzAnchor === 'page' ? `${(-fl.pgMarRightDxa / 20).toFixed(2)}pt` : '0pt';
+      } else if (spec === 'center') {
+        table.style.cssFloat = 'none';
+        table.style.marginLeft = 'auto';
+        table.style.marginRight = 'auto';
+      } else if (spec === 'left') {
+        table.style.cssFloat = 'left';
+        table.style.marginRight = `${(fl.rightFromTextDxa / 20).toFixed(2)}pt`;
+        table.style.marginLeft = fl.horzAnchor === 'page' ? `${(-fl.pgMarLeftDxa / 20).toFixed(2)}pt` : '0pt';
+      } else if (fl.tblpX != null) {
+        table.style.cssFloat = 'left';
+        const offsetDxa = fl.horzAnchor === 'page' ? fl.tblpX - fl.pgMarLeftDxa : fl.tblpX;
+        table.style.marginLeft = `${(offsetDxa / 20).toFixed(2)}pt`;
+        table.style.marginRight = `${(fl.rightFromTextDxa / 20).toFixed(2)}pt`;
+      }
+
+      if (fl.tblpY != null && fl.isAtSectionStart) {
+        const yOffsetDxa = fl.vertAnchor === 'page' ? fl.tblpY - fl.pgMarTopDxa : fl.tblpY;
+        if (yOffsetDxa >= 0) {
+          table.style.marginTop = `${(yOffsetDxa / 20).toFixed(2)}pt`;
+        }
+      }
+    }
+  }
+
+  const paraUpdates: Array<{ p: HTMLElement; max?: number; clearMinHeight?: boolean }> = [];
   host.querySelectorAll<HTMLElement>('p').forEach((p) => {
-    if (!p.style.lineHeight.endsWith('pt')) return;
+    const lh = p.style.lineHeight;
+    if (lh && !lh.endsWith('pt') && !p.style.minHeight) {
+      paraUpdates.push({ p, clearMinHeight: true });
+      return;
+    }
+    if (!lh.endsWith('pt')) return;
     let max = 0;
     p.querySelectorAll<HTMLElement>('span').forEach((s) => {
       let hasText = false;
@@ -506,8 +630,9 @@ function calibrateRenderedLayout(host: HTMLElement): void {
     });
     if (max > 0) paraUpdates.push({ p, max });
   });
-  for (const { p, max } of paraUpdates) {
-    p.style.fontSize = `${max}px`;
+  for (const { p, max, clearMinHeight } of paraUpdates) {
+    if (clearMinHeight) p.style.minHeight = '0';
+    if (max !== undefined) p.style.fontSize = `${max}px`;
   }
 
   const cellUpdates: Array<{ td: HTMLElement; paddingLeft?: string; paddingRight?: string }> = [];
@@ -585,9 +710,12 @@ async function runPreprocess(rawBytes: Uint8Array, className: string): Promise<W
     }
   }
 
-  /* ---- section grids ---- */
-  const grids = Array.from(documentDoc.getElementsByTagNameNS(W_NS, 'sectPr')).map((s) => parseGrid(s));
+  /* ---- section grids & page margins ---- */
+  const sectPrEls = Array.from(documentDoc.getElementsByTagNameNS(W_NS, 'sectPr'));
+  const grids = sectPrEls.map((s) => parseGrid(s));
   if (grids.length === 0) grids.push({ pitchDxa: 0, pitchPt: 0, snap: false });
+  const sectionMargins = sectPrEls.map((s) => parsePageMargins(s));
+  if (sectionMargins.length === 0) sectionMargins.push({ topDxa: 1440, leftDxa: 1440, rightDxa: 1440 });
 
   /* ---- theme font resolution ---- */
   const themeFont = (slot: string | null): string | undefined => {
@@ -1147,14 +1275,106 @@ async function runPreprocess(rawBytes: Uint8Array, className: string): Promise<W
   };
 
   const nonMainGrid: GridInfo = { pitchDxa: grids[0].pitchDxa, pitchPt: grids[0].pitchPt, snap: false };
+  const tableFixes: TableLayoutFix[] = [];
+
   for (const [path, doc] of partDocs) {
     const isMain = path === docPath;
     const paras = Array.from(doc.getElementsByTagNameNS(W_NS, 'p'));
     let sectIdx = 0;
-    for (const p of paras) {
+    for (let pi = 0; pi < paras.length; pi++) {
+      const p = paras[pi];
       const grid = isMain ? grids[Math.min(sectIdx, grids.length - 1)] : nonMainGrid;
       processParagraph(doc, p, grid);
-      if (isMain && kid(kid(p, 'pPr'), 'sectPr')) sectIdx++;
+      if (isMain) {
+        const sectPr = kid(kid(p, 'pPr'), 'sectPr');
+        if (sectPr && !hasAncestor(p, 'tc')) {
+          sectIdx++;
+          const sectType = attr(kid(sectPr, 'type'), 'val') ?? 'nextPage';
+          const hasTrailingContent = pi < paras.length - 1;
+          const hasExistingBreak = Array.from(p.getElementsByTagNameNS(W_NS, 'br')).some(
+            (b) => attr(b, 'type') === 'page',
+          );
+          // docx-preview only splits sections when page dimensions/orientation change, ignoring
+          // OOXML's default nextPage section break. Appending a page break renders nothing visually
+          // (renderBreak returns null for non-textWrapping breaks) while starting a new page.
+          if (sectType !== 'continuous' && hasTrailingContent && !hasExistingBreak) {
+            const brRun = doc.createElementNS(W_NS, 'w:r');
+            const br = doc.createElementNS(W_NS, 'w:br');
+            setW(br, 'type', 'page');
+            brRun.appendChild(br);
+            p.appendChild(brRun);
+
+            // Avoid double page breaks when Word also stamped a leading lastRenderedPageBreak
+            // on the first paragraph of the new section (otherwise docx-preview emits a blank page).
+            const nextP = paras[pi + 1];
+            if (nextP) {
+              const firstRun = Array.from(nextP.getElementsByTagNameNS(W_NS, 'r')).find(
+                (r) => ownerParagraph(r) === nextP,
+              );
+              if (firstRun) {
+                for (const c of kids(firstRun)) {
+                  if (c.localName === 'rPr') continue;
+                  if (c.localName === 'lastRenderedPageBreak') {
+                    firstRun.removeChild(c);
+                  }
+                  break;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    if (isMain) {
+      const body = kid(doc.documentElement, 'body');
+      if (body) {
+        let curSect = 0;
+        let seenContentInSect = false;
+        const visitBodyNode = (node: Element): void => {
+          if (node.namespaceURI !== W_NS) return;
+          if (node.localName === 'sdt') {
+            const sdtContent = kid(node, 'sdtContent');
+            if (sdtContent) kids(sdtContent).forEach(visitBodyNode);
+            return;
+          }
+          if (node.localName === 'tbl') {
+            const tblPr = kid(node, 'tblPr');
+            const tblLayoutEl = kid(tblPr, 'tblLayout');
+            const fixedLayout = attr(tblLayoutEl, 'type') === 'fixed';
+            const tblpPr = kid(tblPr, 'tblpPr');
+            const fix: TableLayoutFix = { fixedLayout };
+            if (tblpPr) {
+              const mar = sectionMargins[Math.min(curSect, sectionMargins.length - 1)];
+              fix.floating = {
+                tblpXSpec: attr(tblpPr, 'tblpXSpec') ?? undefined,
+                tblpX: intAttr(tblpPr, 'tblpX') ?? undefined,
+                tblpY: intAttr(tblpPr, 'tblpY') ?? undefined,
+                horzAnchor: attr(tblpPr, 'horzAnchor') ?? 'text',
+                vertAnchor: attr(tblpPr, 'vertAnchor') ?? 'text',
+                leftFromTextDxa: intAttr(tblpPr, 'leftFromText') ?? 0,
+                rightFromTextDxa: intAttr(tblpPr, 'rightFromText') ?? 0,
+                topFromTextDxa: intAttr(tblpPr, 'topFromText') ?? 0,
+                bottomFromTextDxa: intAttr(tblpPr, 'bottomFromText') ?? 0,
+                pgMarTopDxa: mar.topDxa,
+                pgMarLeftDxa: mar.leftDxa,
+                pgMarRightDxa: mar.rightDxa,
+                isAtSectionStart: !seenContentInSect,
+                pageParity: curSect % 2 === 0 ? 'odd' : 'even',
+              };
+            }
+            tableFixes.push(fix);
+            seenContentInSect = true;
+          } else if (node.localName === 'p') {
+            if (kid(kid(node, 'pPr'), 'sectPr')) {
+              curSect++;
+              seenContentInSect = false;
+            } else {
+              seenContentInSect = true;
+            }
+          }
+        };
+        kids(body).forEach(visitBodyNode);
+      }
     }
     for (const tbl of Array.from(doc.getElementsByTagNameNS(W_NS, 'tbl'))) processTable(doc, tbl);
   }
@@ -1203,8 +1423,19 @@ async function runPreprocess(rawBytes: Uint8Array, className: string): Promise<W
     settings.compressPunctuation ? '\n  text-spacing-trim: normal;' : ''
   }\n}`);
   css.push(...letterSpacingCss);
+  // Reset inherited exact `min-height` on paragraph styles that explicitly override lineRule="auto"
+  for (const raw of rawStyles.values()) {
+    if (raw.type === 'paragraph' && raw.own.spacing.line != null && (raw.own.spacing.lineRule ?? 'auto') === 'auto') {
+      const cls = `${className}_${cssIdent(escapeClassName(raw.id))}`;
+      css.push(`.${className} p.${cls} { min-height: 0; }`);
+    }
+  }
 
-  return { buffer, injectedCss: css.join('\n') };
+  return {
+    buffer,
+    injectedCss: css.join('\n'),
+    layoutMeta: { className, tables: tableFixes },
+  };
 }
 
 function isNoBorder(b: BorderSpec | undefined): boolean {
