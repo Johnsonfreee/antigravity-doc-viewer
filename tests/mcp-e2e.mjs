@@ -349,6 +349,61 @@ async function main() {
     assert.ok(md.structuredContent.html.includes('data:image/png;base64,'));
     assert.ok(!md.structuredContent.html.includes('<script>'));
     assert.equal(md.structuredContent.toc.length, 2);
+    const mdTextSummary = md.content?.[0]?.text || '';
+    assert.ok(Buffer.byteLength(mdTextSummary, 'utf-8') < 512, `app_render_markdown content[0].text should be concise summary, got ${mdTextSummary.length} chars`);
+
+    // 6b. Long Markdown chunked rendering (fenced code integrity, cross-chunk ref links, per-chunk heading IDs)
+    const longMdPath = path.join(fixtureDir, 'docs', 'long-guide.md');
+    const longMdSections = [];
+    for (let i = 1; i <= 220; i++) {
+      longMdSections.push(
+        `## Long Section ${i}\n\n` +
+          `Paragraph ${i} with [shared ref][ref-shared] and **bold** text for chunk boundary verification.\n\n` +
+          '```typescript\n' +
+          `export function fn${i}(x: number): number {\n  return x + ${i};\n}\n` +
+          '```\n\n' +
+          `Additional prose line for section ${i} to ensure the document spans well over 60 KiB across chunks.\n\n`,
+      );
+    }
+    longMdSections.push('[ref-shared]: https://example.com/shared-ref "Shared Reference"\n');
+    await fs.writeFile(longMdPath, `# Long Guide Title\n\n${longMdSections.join('')}`, 'utf-8');
+
+    const mdChunk0 = await client.callTool({
+      name: 'app_render_markdown',
+      arguments: { path: longMdPath, chunked: true, chunkIndex: 0 },
+    });
+    assert.equal(mdChunk0.structuredContent.chunked, true);
+    assert.equal(mdChunk0.structuredContent.chunkIndex, 0);
+    assert.ok(mdChunk0.structuredContent.totalChunks > 1, 'long markdown should split into multiple chunks');
+    assert.ok(mdChunk0.structuredContent.toc.length >= 91, 'chunk 0 should include full document TOC');
+    assert.ok(mdChunk0.structuredContent.toc.some((t) => t.id.startsWith('md-c0-h') && t.chunkIndex === 0));
+    assert.ok(mdChunk0.structuredContent.toc.some((t) => t.id.startsWith('md-c1-h') && t.chunkIndex === 1));
+    assert.ok(
+      mdChunk0.structuredContent.html.includes('href="https://example.com/shared-ref"'),
+      'cross-chunk reference link must resolve in chunk 0',
+    );
+    assert.ok(
+      mdChunk0.structuredContent.html.includes('id="md-c0-h1"'),
+      'chunk 0 HTML must use deterministic md-c0-h* heading IDs',
+    );
+    assert.ok(
+      Buffer.byteLength(mdChunk0.content?.[0]?.text || '', 'utf-8') < 512,
+      'chunked app_render_markdown content[0].text must be a concise summary',
+    );
+    assert.ok(Array.isArray(mdChunk0.structuredContent.chunkEstimates));
+    assert.equal(mdChunk0.structuredContent.chunkEstimates.length, mdChunk0.structuredContent.totalChunks);
+
+    const mdChunk1 = await client.callTool({
+      name: 'app_render_markdown',
+      arguments: { path: longMdPath, chunked: true, chunkIndex: 1 },
+    });
+    assert.equal(mdChunk1.structuredContent.chunked, true);
+    assert.equal(mdChunk1.structuredContent.chunkIndex, 1);
+    assert.equal(mdChunk1.structuredContent.toc.length, 0, 'chunk > 0 should not resend full TOC');
+    assert.ok(mdChunk1.structuredContent.html.includes('id="md-c1-h1"'), 'chunk 1 HTML must include md-c1-h1');
+    const preOpenCount = (mdChunk1.structuredContent.html.match(/<pre\b/g) || []).length;
+    const preCloseCount = (mdChunk1.structuredContent.html.match(/<\/pre>/g) || []).length;
+    assert.equal(preOpenCount, preCloseCount, 'fenced code blocks must not be split across chunks');
 
     // 7. DOCX inspect + cross-run draft edit + worktree diff + approve + version history + restore
     const docxPath = path.join(fixtureDir, 'docs', 'spec.docx');
@@ -1264,6 +1319,39 @@ async function main() {
     assert.equal(apiFileMissing.status, 404);
     const missingJson = await apiFileMissing.json();
     assert.equal(missingJson.ok, false);
+
+    // 14c. Loopback /api/tool gzip compression on large responses
+    const toolGzipResp = await new Promise((resolve, reject) => {
+      const reqBody = Buffer.from(
+        JSON.stringify({ name: 'app_render_markdown', args: { path: longMdPath, chunked: true, chunkIndex: 0 } }),
+        'utf-8',
+      );
+      const req = http.request(
+        `${rt.origin}/api/tool`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Content-Length': reqBody.byteLength,
+            'Accept-Encoding': 'gzip',
+            'x-doc-viewer-token': rt.token,
+          },
+        },
+        (res) => {
+          const chunks = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+        },
+      );
+      req.on('error', reject);
+      req.end(reqBody);
+    });
+    assert.equal(toolGzipResp.status, 200);
+    assert.equal(toolGzipResp.headers['content-encoding'], 'gzip');
+    assert.ok(String(toolGzipResp.headers.vary || '').toLowerCase().includes('accept-encoding'));
+    const toolGzipJson = JSON.parse(gunzipSync(toolGzipResp.body).toString('utf-8'));
+    assert.equal(toolGzipJson.ok, true);
+    assert.equal(toolGzipJson.structuredContent.chunked, true);
 
     // 15. Recent History Delete & Auto-Prune for Deleted / Moved Files
     const histKeepPath = path.join(fixtureDir, 'docs', 'hist-keep.md');

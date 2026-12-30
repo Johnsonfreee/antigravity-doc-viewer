@@ -39,17 +39,27 @@ function constantTimeTokenEquals(candidate: string | null | undefined, expected:
   return crypto.timingSafeEqual(a, b);
 }
 
-function sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
+function sendJson(
+  res: http.ServerResponse,
+  status: number,
+  payload: unknown,
+  req?: http.IncomingMessage,
+): void {
   if (res.headersSent || res.writableEnded) return;
-  const body = JSON.stringify(payload);
+  const rawBuf = Buffer.from(JSON.stringify(payload), 'utf-8');
+  const acceptEncoding =
+    typeof req?.headers['accept-encoding'] === 'string' ? req.headers['accept-encoding'] : '';
+  const useGzip = rawBuf.byteLength >= 16 * 1024 && /\bgzip\b/i.test(acceptEncoding);
+  const bodyBuf = useGzip ? gzipSync(rawBuf) : rawBuf;
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
-    'Content-Length': Buffer.byteLength(body, 'utf-8'),
+    ...(useGzip ? { 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding' } : {}),
+    'Content-Length': bodyBuf.byteLength,
   });
-  res.end(body);
+  res.end(bodyBuf);
 }
 
 function sendText(res: http.ServerResponse, status: number, text: string): void {
@@ -637,12 +647,17 @@ export class LoopbackViewerBridge {
         .map((c) => c.text)
         .join('\n');
 
-      sendJson(res, 200, {
-        ok: !result.isError,
-        structuredContent: result.structuredContent,
-        isError: Boolean(result.isError),
-        ...(result.isError && errorText ? { errorText } : {}),
-      });
+      sendJson(
+        res,
+        200,
+        {
+          ok: !result.isError,
+          structuredContent: result.structuredContent,
+          isError: Boolean(result.isError),
+          ...(result.isError && errorText ? { errorText } : {}),
+        },
+        req,
+      );
       return;
     }
 

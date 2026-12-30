@@ -4,7 +4,7 @@ import type { OutlineNode } from './pdfViewer';
 
 export interface SimpleViewerController {
   getContextSummary: () => string;
-  scrollToHeading?: (id: string) => void;
+  scrollToHeading?: (id: string) => void | Promise<void>;
   destroy?: () => void;
 }
 
@@ -37,13 +37,33 @@ export async function mountRichDocView(opts: {
 
   const data = await mcp.callTool<{
     html: string;
-    toc: Array<{ id: string; level: number; text: string }>;
+    toc: Array<{ id: string; level: number; text: string; chunkIndex?: number }>;
     truncated?: boolean;
-  }>('app_render_markdown', { path: filePath });
+    chunked?: boolean;
+    chunkIndex?: number;
+    totalChunks?: number;
+    chunkEstimates?: number[];
+    plainTextPreview?: string;
+  }>('app_render_markdown', { path: filePath, chunked: true, chunkIndex: 0 });
 
   let fontSize = 13.5;
+  const totalChunks = Math.max(1, data.totalChunks ?? 1);
+  const loadedChunks = new Set<number>([0]);
+  const inFlight = new Map<number, Promise<void>>();
+  const headingToChunk = new Map<string, number>();
+  for (const t of data.toc || []) {
+    if (typeof t.chunkIndex === 'number') {
+      headingToChunk.set(t.id, t.chunkIndex);
+    }
+  }
+  let destroyed = false;
+  let prefetchTimer: number | undefined;
+  let observer: IntersectionObserver | null = null;
 
-  const extraMeta = data.truncated ? '已截断前 5 MiB' : '';
+  const extraParts: string[] = [];
+  if (data.truncated) extraParts.push('已截断前 5 MiB');
+  if (totalChunks > 1) extraParts.push(`分段按需渲染（共 ${totalChunks} 段）`);
+  const extraMeta = extraParts.join(' · ');
 
   container.innerHTML = `
     <div class="subtoolbar">
@@ -54,13 +74,92 @@ export async function mountRichDocView(opts: {
       <button id="doc-font-up" class="btn-sm">A+</button>
       <button id="doc-copy-text" class="btn-sm">复制纯文本</button>
     </div>
-    <div class="viewer-scroll">
+    <div id="doc-scroll" class="viewer-scroll">
       <article id="doc-prose" class="prose" style="font-size:${fontSize}px"></article>
     </div>
   `;
 
+  const scrollEl = container.querySelector<HTMLElement>('#doc-scroll')!;
   const proseEl = container.querySelector<HTMLElement>('#doc-prose')!;
-  proseEl.innerHTML = data.html;
+
+  const chunkEls = new Array<HTMLElement>(totalChunks);
+  const frag = document.createDocumentFragment();
+  const firstSec = document.createElement('section');
+  firstSec.className = 'md-chunk';
+  firstSec.dataset.chunkIndex = '0';
+  firstSec.dataset.loaded = '1';
+  firstSec.innerHTML = data.html;
+  chunkEls[0] = firstSec;
+  frag.appendChild(firstSec);
+
+  const estimates = data.chunkEstimates || [];
+  for (let i = 1; i < totalChunks; i++) {
+    const sec = document.createElement('section');
+    sec.className = 'md-chunk md-chunk-pending';
+    sec.dataset.chunkIndex = String(i);
+    const est = estimates[i] ?? 600;
+    sec.style.minHeight = `${est}px`;
+    sec.textContent = `正在加载分段 (${i + 1}/${totalChunks})…`;
+    chunkEls[i] = sec;
+    frag.appendChild(sec);
+  }
+  proseEl.appendChild(frag);
+
+  const loadChunk = (idx: number): Promise<void> => {
+    if (destroyed || idx < 0 || idx >= totalChunks || loadedChunks.has(idx)) {
+      return Promise.resolve();
+    }
+    const existing = inFlight.get(idx);
+    if (existing) return existing;
+
+    const sec = chunkEls[idx];
+    const p = mcp
+      .callTool<{ html: string }>('app_render_markdown', {
+        path: filePath,
+        chunked: true,
+        chunkIndex: idx,
+      })
+      .then((res) => {
+        if (destroyed) return;
+        sec.innerHTML = res.html;
+        sec.classList.remove('md-chunk-pending');
+        sec.style.minHeight = '';
+        sec.dataset.loaded = '1';
+        loadedChunks.add(idx);
+        observer?.unobserve(sec);
+      })
+      .catch(() => {
+        if (destroyed) return;
+        sec.textContent = `分段 ${idx + 1}/${totalChunks} 加载失败，滚动重试`;
+      })
+      .finally(() => {
+        inFlight.delete(idx);
+      });
+    inFlight.set(idx, p);
+    return p;
+  };
+
+  if (totalChunks > 1 && typeof IntersectionObserver === 'function') {
+    observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const idx = Number((entry.target as HTMLElement).dataset.chunkIndex);
+          if (Number.isInteger(idx) && idx > 0) {
+            void loadChunk(idx);
+          }
+        }
+      },
+      { root: scrollEl, rootMargin: '900px 0px' },
+    );
+    for (let i = 1; i < totalChunks; i++) {
+      observer.observe(chunkEls[i]);
+    }
+    prefetchTimer = window.setTimeout(() => {
+      prefetchTimer = undefined;
+      if (!destroyed) void loadChunk(1);
+    }, 120);
+  }
 
   opts.onOutline?.(
     (data.toc || []).map((t) => ({
@@ -81,14 +180,39 @@ export async function mountRichDocView(opts: {
   });
 
   container.querySelector('#doc-copy-text')!.addEventListener('click', async () => {
-    await navigator.clipboard?.writeText(proseEl.innerText);
+    if (totalChunks <= 1 || loadedChunks.size >= totalChunks) {
+      await navigator.clipboard?.writeText(proseEl.innerText);
+      return;
+    }
+    try {
+      const { bytes } = await mcp.readBinaryFile(filePath, { useDraft: true });
+      await navigator.clipboard?.writeText(new TextDecoder('utf-8').decode(bytes));
+    } catch {
+      await navigator.clipboard?.writeText(proseEl.innerText);
+    }
   });
 
   return {
-    getContextSummary: () => proseEl.innerText.slice(0, 6000),
-    scrollToHeading(id: string) {
-      const target = proseEl.querySelector<HTMLElement>(`#${CSS.escape(id)}`);
+    getContextSummary: () => data.plainTextPreview || (proseEl.textContent || '').slice(0, 6000),
+    async scrollToHeading(id: string) {
+      const chunkIdx = headingToChunk.get(id);
+      if (chunkIdx !== undefined && !loadedChunks.has(chunkIdx)) {
+        await loadChunk(chunkIdx);
+      }
+      if (destroyed) return;
+      const target =
+        proseEl.querySelector<HTMLElement>(`#${CSS.escape(id)}`) ||
+        (chunkIdx !== undefined ? chunkEls[chunkIdx] : null);
       target?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    },
+    destroy() {
+      destroyed = true;
+      if (prefetchTimer !== undefined) {
+        window.clearTimeout(prefetchTimer);
+        prefetchTimer = undefined;
+      }
+      observer?.disconnect();
+      observer = null;
     },
   };
 }

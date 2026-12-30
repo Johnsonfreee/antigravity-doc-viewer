@@ -61,30 +61,52 @@ async function getHljs(): Promise<HLJSApi> {
   return hljsPromise;
 }
 
-let markedPromise: Promise<Marked> | null = null;
-async function getMarkedInstance(): Promise<Marked> {
-  if (!markedPromise) {
-    markedPromise = (async () => {
-      const [{ Marked: MarkedCtor, Renderer: RendererCtor }, hljs] = await Promise.all([
-        import('marked'),
-        getHljs(),
-      ]);
-      const renderer = new (RendererCtor as typeof Renderer)();
-      renderer.code = ({ text, lang }) => {
-        const cleanLang = (lang || '').trim().split(/\s+/)[0].toLowerCase();
-        let highlighted: string;
-        if (cleanLang && hljs.getLanguage(cleanLang)) {
-          highlighted = hljs.highlight(text, { language: cleanLang, ignoreIllegals: true }).value;
-        } else {
-          highlighted = escapeHtml(text);
-        }
-        const langLabel = cleanLang ? `<span class="code-lang">${escapeHtml(cleanLang)}</span>` : '';
-        return `<pre class="hljs-block">${langLabel}<code class="hljs language-${escapeHtml(cleanLang || 'plaintext')}">${highlighted}</code></pre>`;
-      };
-      return new (MarkedCtor as typeof Marked)({ gfm: true, breaks: false, renderer });
-    })();
+const MAX_HLJS_BLOCK_CHARS = 16_384;
+const MAX_FULL_MD_HLJS_CHARS = 120_000;
+const MD_CHUNK_THRESHOLD_BYTES = 48 * 1024;
+const MD_CHUNK_TARGET_BYTES = 24 * 1024;
+const MD_CHUNK_HARD_BYTES = 64 * 1024;
+const MD_REF_DEFS_MAX_BYTES = 32 * 1024;
+const MAX_MD_CACHE = 8;
+
+type MarkedModule = { Marked: typeof Marked; Renderer: typeof Renderer };
+let markedModulePromise: Promise<MarkedModule> | null = null;
+async function getMarkedDeps(): Promise<{ markedMod: MarkedModule; hljs: HLJSApi }> {
+  if (!markedModulePromise) {
+    markedModulePromise = import('marked').then((m) => ({
+      Marked: m.Marked as typeof Marked,
+      Renderer: m.Renderer as typeof Renderer,
+    }));
   }
-  return markedPromise;
+  const [markedMod, hljs] = await Promise.all([markedModulePromise, getHljs()]);
+  return { markedMod, hljs };
+}
+
+function createMarkdownInstance(
+  markedMod: MarkedModule,
+  hljs: HLJSApi,
+  maxTotalHighlightChars: number,
+): Marked {
+  let remainingHighlightChars = maxTotalHighlightChars;
+  const renderer = new (markedMod.Renderer as typeof Renderer)();
+  renderer.code = ({ text, lang }) => {
+    const cleanLang = (lang || '').trim().split(/\s+/)[0].toLowerCase();
+    let highlighted: string;
+    if (
+      cleanLang &&
+      text.length <= MAX_HLJS_BLOCK_CHARS &&
+      text.length <= remainingHighlightChars &&
+      hljs.getLanguage(cleanLang)
+    ) {
+      remainingHighlightChars -= text.length;
+      highlighted = hljs.highlight(text, { language: cleanLang, ignoreIllegals: true }).value;
+    } else {
+      highlighted = escapeHtml(text);
+    }
+    const langLabel = cleanLang ? `<span class="code-lang">${escapeHtml(cleanLang)}</span>` : '';
+    return `<pre class="hljs-block">${langLabel}<code class="hljs language-${escapeHtml(cleanLang || 'plaintext')}">${highlighted}</code></pre>`;
+  };
+  return new (markedMod.Marked as typeof Marked)({ gfm: true, breaks: false, renderer });
 }
 
 let xlsxPromise: Promise<typeof XLSXTypes> | null = null;
@@ -102,6 +124,7 @@ export interface TocItem {
   id: string;
   level: number;
   text: string;
+  chunkIndex?: number;
 }
 
 const IMAGE_MIME_MAP: Record<string, string> = {
@@ -199,7 +222,10 @@ function stripTags(html: string): string {
     .trim();
 }
 
-export function extractTocAndAddIds(html: string): { html: string; toc: TocItem[] } {
+export function extractTocAndAddIds(
+  html: string,
+  idPrefix = 'sec-',
+): { html: string; toc: TocItem[] } {
   const toc: TocItem[] = [];
   let counter = 0;
 
@@ -208,7 +234,7 @@ export function extractTocAndAddIds(html: string): { html: string; toc: TocItem[
     const text = stripTags(inner);
     if (!text) return `<h${level}${attrs}>${inner}</h${level}>`;
     counter += 1;
-    const id = `sec-${counter}`;
+    const id = `${idPrefix}${counter}`;
     const cleanedAttrs = String(attrs).replace(/\s+id\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/i, '');
     toc.push({ id, level, text });
     return `<h${level} id="${id}"${cleanedAttrs}>${inner}</h${level}>`;
@@ -278,38 +304,328 @@ async function inlineLocalImages(
   return out;
 }
 
-export async function renderMarkdown(rawPath: string): Promise<{
+interface CachedMarkdownDoc {
+  mtimeMs: number;
+  size: number;
+  truncated: boolean;
+  chunks: string[];
+  refDefsFooter: string;
+  toc: TocItem[];
+  chunkEstimates: number[];
+  plainTextPreview: string;
+  renderedChunks: Map<number, string>;
+}
+
+const mdDocCache = new Map<string, CachedMarkdownDoc>();
+
+function stripInlineMarkdown(raw: string): string {
+  return stripTags(raw)
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/(\*\*|__)(.*?)\1/g, '$2')
+    .replace(/(\*|_)(.*?)\1/g, '$2')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function splitMarkdownIntoChunks(content: string): {
+  chunks: string[];
+  refDefsFooter: string;
+  chunkEstimates: number[];
+  toc: TocItem[];
+} {
+  const totalBytes = Buffer.byteLength(content, 'utf-8');
+  const lines = content.split(/\r?\n/);
+
+  const shouldSplit = totalBytes > MD_CHUNK_THRESHOLD_BYTES;
+  const chunks: string[] = [];
+  const refDefs: string[] = [];
+  let refDefBytes = 0;
+
+  let curLines: string[] = [];
+  let curBytes = 0;
+  let fenceChar = '';
+  let fenceLen = 0;
+
+  const findNextNonEmpty = (fromIdx: number): string | null => {
+    for (let j = fromIdx; j < lines.length; j++) {
+      if (lines[j].trim().length > 0) return lines[j];
+    }
+    return null;
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const lineBytes = Buffer.byteLength(line, 'utf-8') + 1;
+
+    if (fenceChar) {
+      curLines.push(line);
+      curBytes += lineBytes;
+      const closeMatch = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+      if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+        fenceChar = '';
+        fenceLen = 0;
+      }
+      continue;
+    }
+
+    const openMatch = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+    if (openMatch) {
+      if (shouldSplit && curBytes >= MD_CHUNK_TARGET_BYTES && curLines.length > 0) {
+        chunks.push(curLines.join('\n'));
+        curLines = [];
+        curBytes = 0;
+      }
+      fenceChar = openMatch[1][0];
+      fenceLen = openMatch[1].length;
+      curLines.push(line);
+      curBytes += lineBytes;
+      continue;
+    }
+
+    if (/^ {0,3}\[[^\]]+\]:\s+\S/.test(line) && refDefBytes < MD_REF_DEFS_MAX_BYTES) {
+      refDefs.push(line);
+      refDefBytes += lineBytes;
+      const next = lines[i + 1];
+      if (next && /^\s+(?:"[^"]*"|'[^']*'|\([^)]*\))\s*$/.test(next) && refDefBytes < MD_REF_DEFS_MAX_BYTES) {
+        refDefs.push(next);
+        refDefBytes += Buffer.byteLength(next, 'utf-8') + 1;
+      }
+    }
+
+    if (shouldSplit && curLines.length > 0) {
+      if (curBytes >= MD_CHUNK_TARGET_BYTES && /^ {0,3}#{1,4}[ \t]+/.test(line)) {
+        chunks.push(curLines.join('\n'));
+        curLines = [];
+        curBytes = 0;
+      } else if (curBytes >= MD_CHUNK_TARGET_BYTES && line.trim() === '') {
+        const nextLine = findNextNonEmpty(i + 1);
+        const isTableOrIndented =
+          nextLine !== null && (/^ {0,3}\|/.test(nextLine) || /^(?: {2,}|\t)/.test(nextLine));
+        if (!isTableOrIndented || curBytes >= MD_CHUNK_HARD_BYTES) {
+          curLines.push(line);
+          chunks.push(curLines.join('\n'));
+          curLines = [];
+          curBytes = 0;
+          continue;
+        }
+      } else if (curBytes >= MD_CHUNK_HARD_BYTES && line.trim() === '') {
+        curLines.push(line);
+        chunks.push(curLines.join('\n'));
+        curLines = [];
+        curBytes = 0;
+        continue;
+      }
+    }
+
+    curLines.push(line);
+    curBytes += lineBytes;
+  }
+
+  if (curLines.length > 0 || chunks.length === 0) {
+    chunks.push(curLines.join('\n'));
+  }
+
+  const refDefsFooter = chunks.length > 1 ? refDefs.join('\n') : '';
+  const toc: TocItem[] = [];
+  const chunkEstimates: number[] = [];
+
+  for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
+    const chunkLines = chunks[cIdx].split('\n');
+    chunkEstimates.push(Math.max(240, Math.min(3600, Math.round(chunkLines.length * 24))));
+
+    let inFence = '';
+    let inFenceLen = 0;
+    let localIdx = 0;
+    for (let li = 0; li < chunkLines.length; li++) {
+      const ln = chunkLines[li];
+      if (inFence) {
+        const cm = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(ln);
+        if (cm && cm[1][0] === inFence && cm[1].length >= inFenceLen) {
+          inFence = '';
+          inFenceLen = 0;
+        }
+        continue;
+      }
+      const om = /^ {0,3}(`{3,}|~{3,})/.exec(ln);
+      if (om) {
+        inFence = om[1][0];
+        inFenceLen = om[1].length;
+        continue;
+      }
+      if (/^ {0,3}>/.test(ln) || /^(?: {4}|\t)/.test(ln)) continue;
+
+      const atx = /^ {0,3}(#{1,4})[ \t]+(.+?)(?:[ \t]+#+[ \t]*)?$/.exec(ln);
+      if (atx) {
+        const text = stripInlineMarkdown(atx[2]);
+        if (text) {
+          localIdx += 1;
+          toc.push({ id: `md-c${cIdx}-h${localIdx}`, level: atx[1].length, text, chunkIndex: cIdx });
+        }
+        continue;
+      }
+
+      const rawH = /<h([1-4])\b[^>]*>([\s\S]*?)<\/h\1>/i.exec(ln);
+      if (rawH) {
+        const text = stripTags(rawH[2]);
+        if (text) {
+          localIdx += 1;
+          toc.push({ id: `md-c${cIdx}-h${localIdx}`, level: Number(rawH[1]), text, chunkIndex: cIdx });
+        }
+        continue;
+      }
+
+      if (li + 1 < chunkLines.length && ln.trim().length > 0 && !/^[|#\-*+>]/.test(ln.trim())) {
+        const setext = /^ {0,3}(={2,}|-{2,})[ \t]*$/.exec(chunkLines[li + 1]);
+        if (setext && !/^\d+\.\s/.test(ln.trim())) {
+          const text = stripInlineMarkdown(ln);
+          if (text) {
+            localIdx += 1;
+            toc.push({
+              id: `md-c${cIdx}-h${localIdx}`,
+              level: setext[1][0] === '=' ? 1 : 2,
+              text,
+              chunkIndex: cIdx,
+            });
+          }
+          li += 1;
+        }
+      }
+    }
+  }
+
+  return { chunks, refDefsFooter, chunkEstimates, toc };
+}
+
+export async function renderMarkdown(
+  rawPath: string,
+  options: { chunked?: boolean; chunkIndex?: number } = {},
+): Promise<{
   html: string;
   toc: TocItem[];
   truncated: boolean;
   totalBytes: number;
+  chunked?: boolean;
+  chunkIndex?: number;
+  totalChunks?: number;
+  chunkEstimates?: number[];
+  plainTextPreview?: string;
 }> {
-  const markedInstance = await getMarkedInstance();
+  const { markedMod, hljs } = await getMarkedDeps();
   const filePath = resolveInputPath(rawPath);
   const stat = await fs.stat(filePath);
   const maxBytes = 5 * 1024 * 1024;
-  let truncated = false;
-  let content: string;
 
-  if (stat.size > maxBytes) {
-    truncated = true;
-    const handle = await fs.open(filePath, 'r');
-    try {
-      const buf = Buffer.allocUnsafe(maxBytes);
-      const { bytesRead } = await handle.read(buf, 0, maxBytes, 0);
-      content = buf.subarray(0, bytesRead).toString('utf-8');
-    } finally {
-      await handle.close();
+  if (!options.chunked) {
+    let truncated = false;
+    let content: string;
+    if (stat.size > maxBytes) {
+      truncated = true;
+      const handle = await fs.open(filePath, 'r');
+      try {
+        const buf = Buffer.allocUnsafe(maxBytes);
+        const { bytesRead } = await handle.read(buf, 0, maxBytes, 0);
+        content = buf.subarray(0, bytesRead).toString('utf-8');
+      } finally {
+        await handle.close();
+      }
+    } else {
+      content = await fs.readFile(filePath, 'utf-8');
     }
-  } else {
-    content = await fs.readFile(filePath, 'utf-8');
+
+    const markedInstance = createMarkdownInstance(markedMod, hljs, MAX_FULL_MD_HLJS_CHARS);
+    const rawHtml = await markedInstance.parse(content);
+    const inlined = await inlineLocalImages(rawHtml, path.dirname(filePath));
+    const clean = sanitizeHtml(inlined);
+    const { html, toc } = extractTocAndAddIds(clean, 'sec-');
+    return { html, toc, truncated, totalBytes: stat.size };
   }
 
-  const rawHtml = await markedInstance.parse(content);
-  const inlined = await inlineLocalImages(rawHtml, path.dirname(filePath));
-  const clean = sanitizeHtml(inlined);
-  const { html, toc } = extractTocAndAddIds(clean);
-  return { html, toc, truncated, totalBytes: stat.size };
+  let cached = mdDocCache.get(filePath);
+  if (cached && (cached.mtimeMs !== stat.mtimeMs || cached.size !== stat.size)) {
+    mdDocCache.delete(filePath);
+    cached = undefined;
+  }
+
+  if (!cached) {
+    let truncated = false;
+    let content: string;
+    if (stat.size > maxBytes) {
+      truncated = true;
+      const handle = await fs.open(filePath, 'r');
+      try {
+        const buf = Buffer.allocUnsafe(maxBytes);
+        const { bytesRead } = await handle.read(buf, 0, maxBytes, 0);
+        content = buf.subarray(0, bytesRead).toString('utf-8');
+      } finally {
+        await handle.close();
+      }
+    } else {
+      content = await fs.readFile(filePath, 'utf-8');
+    }
+    const split = splitMarkdownIntoChunks(content);
+    cached = {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      truncated,
+      chunks: split.chunks,
+      refDefsFooter: split.refDefsFooter,
+      toc: split.toc,
+      chunkEstimates: split.chunkEstimates,
+      plainTextPreview: content.slice(0, 6000),
+      renderedChunks: new Map(),
+    };
+    mdDocCache.set(filePath, cached);
+    if (mdDocCache.size > MAX_MD_CACHE) {
+      const oldestKey = mdDocCache.keys().next().value;
+      if (oldestKey) mdDocCache.delete(oldestKey);
+    }
+  } else {
+    mdDocCache.delete(filePath);
+    mdDocCache.set(filePath, cached);
+  }
+
+  const totalChunks = cached.chunks.length;
+  const safeIndex = Math.max(0, Math.min(Math.floor(options.chunkIndex ?? 0), totalChunks - 1));
+  let chunkHtml = cached.renderedChunks.get(safeIndex);
+  if (chunkHtml === undefined) {
+    const chunkSrc =
+      totalChunks > 1 && cached.refDefsFooter
+        ? `${cached.chunks[safeIndex]}\n\n${cached.refDefsFooter}`
+        : cached.chunks[safeIndex];
+    const markedInstance = createMarkdownInstance(markedMod, hljs, Number.POSITIVE_INFINITY);
+    const rawHtml = await markedInstance.parse(chunkSrc);
+    const inlined = await inlineLocalImages(rawHtml, path.dirname(filePath));
+    const clean = sanitizeHtml(inlined);
+    const { html } = extractTocAndAddIds(clean, `md-c${safeIndex}-h`);
+    chunkHtml = html;
+    cached.renderedChunks.set(safeIndex, chunkHtml);
+  }
+
+  if (safeIndex === 0) {
+    return {
+      html: chunkHtml,
+      toc: cached.toc,
+      truncated: cached.truncated,
+      totalBytes: stat.size,
+      chunked: true,
+      chunkIndex: 0,
+      totalChunks,
+      chunkEstimates: cached.chunkEstimates,
+      plainTextPreview: cached.plainTextPreview,
+    };
+  }
+
+  return {
+    html: chunkHtml,
+    toc: [],
+    truncated: cached.truncated,
+    totalBytes: stat.size,
+    chunked: true,
+    chunkIndex: safeIndex,
+    totalChunks,
+  };
 }
 
 function indexToColName(idx: number): string {

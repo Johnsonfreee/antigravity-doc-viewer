@@ -2096,6 +2096,19 @@ body {
   box-shadow: var(--paper-shadow);
   line-height: 1.7;
   word-wrap: break-word;
+  contain: style;
+}
+
+.md-chunk {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 600px;
+}
+
+.md-chunk-pending {
+  min-height: 240px;
+  padding: 12px 0;
+  color: var(--fg-3, #9ca3af);
+  font-size: 12px;
 }
 
 .prose h1, .prose h2, .prose h3 { margin: 1.1em 0 0.5em; }

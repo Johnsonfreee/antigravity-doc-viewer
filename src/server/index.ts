@@ -760,7 +760,7 @@ async function main() {
     async ({ path: rawPath, offset = 0, length = MAX_CHUNK_BYTES, useDraft = true }) => {
       try {
         const chunk = await worktrees.readActiveChunk(rawPath, offset, length, useDraft);
-        return okResult(chunk);
+        return okResult(chunk, `Read ${chunk.bytesRead} bytes at offset ${chunk.offset} (eof=${chunk.eof}).`);
       } catch (err) {
         return errorResult(err instanceof Error ? err.message : String(err));
       }
@@ -780,7 +780,7 @@ async function main() {
     async ({ kind, name }) => {
       try {
         const asset = await getPdfAsset(pdfAssetsRoot, kind, name);
-        return okResult(asset);
+        return okResult(asset, `Loaded PDF ${kind} asset ${name} (${asset.byteLength} bytes).`);
       } catch (err) {
         return errorResult(err instanceof Error ? err.message : String(err));
       }
@@ -790,13 +790,21 @@ async function main() {
   registerBridgeAppTool(
     'app_render_markdown',
     {
-      description: 'Render Markdown with syntax highlighting, TOC, and inlined local images.',
-      inputSchema: { path: z.string() },
+      description: 'Render Markdown with syntax highlighting, TOC, and inlined local images (supports chunked mode).',
+      inputSchema: {
+        path: z.string(),
+        chunked: z.boolean().optional(),
+        chunkIndex: z.number().int().min(0).optional(),
+      },
       _meta: appOnlyMeta,
     },
-    async ({ path: rawPath }) => {
+    async ({ path: rawPath, chunked, chunkIndex }) => {
       try {
-        return okResult(await renderMarkdown(rawPath));
+        const rendered = await renderMarkdown(rawPath, { chunked, chunkIndex });
+        const summary = rendered.chunked
+          ? `Rendered Markdown chunk ${(rendered.chunkIndex ?? 0) + 1}/${rendered.totalChunks ?? 1} (${rendered.totalBytes} bytes).`
+          : `Rendered Markdown (${rendered.totalBytes} bytes, ${rendered.toc.length} headings).`;
+        return okResult(rendered, summary);
       } catch (err) {
         return errorResult(err instanceof Error ? err.message : String(err));
       }
@@ -872,10 +880,11 @@ async function main() {
       try {
         const hasDraft = useDraft && (await worktrees.hasActiveDraft(rawPath));
         const bufferOverride = hasDraft ? await worktrees.readActiveBuffer(rawPath, true) : undefined;
-        return okResult({
-          ...(await renderSpreadsheet(rawPath, { sheetName, page, pageSize, search, bufferOverride })),
-          hasDraft,
-        });
+        const rendered = await renderSpreadsheet(rawPath, { sheetName, page, pageSize, search, bufferOverride });
+        return okResult(
+          { ...rendered, hasDraft },
+          `Rendered spreadsheet ${rendered.activeSheet} (${rendered.rows.length} rows, page ${rendered.page}/${rendered.totalPages}).`,
+        );
       } catch (err) {
         return errorResult(err instanceof Error ? err.message : String(err));
       }
@@ -933,7 +942,11 @@ async function main() {
       try {
         const hasDraft = useDraft && (await worktrees.hasActiveDraft(rawPath));
         const buf = await worktrees.readActiveBuffer(rawPath, useDraft);
-        return okResult({ ...(await renderPptxBuffer(buf)), hasDraft });
+        const rendered = await renderPptxBuffer(buf);
+        return okResult(
+          { ...rendered, hasDraft },
+          `Rendered PPTX (${rendered.slideCount} slides).`,
+        );
       } catch (err) {
         return errorResult(err instanceof Error ? err.message : String(err));
       }
@@ -956,7 +969,8 @@ async function main() {
     async ({ path: rawPath, mediaPath, offset = 0, length = MAX_CHUNK_BYTES, useDraft = true }) => {
       try {
         const buf = await worktrees.readActiveBuffer(rawPath, useDraft);
-        return okResult(await readPptxMediaAsset(buf, mediaPath, offset, length));
+        const asset = await readPptxMediaAsset(buf, mediaPath, offset, length);
+        return okResult(asset, `Read PPTX media ${mediaPath} (${asset.bytesRead} bytes, eof=${asset.eof}).`);
       } catch (err) {
         return errorResult(err instanceof Error ? err.message : String(err));
       }
@@ -1086,12 +1100,15 @@ async function main() {
       try {
         const rendered = await renderHtmlFile(rawPath);
         const urls = previewGateway.registerFile(resolveInputPath(rawPath));
-        return okResult({
-          ...rendered,
-          liveUrl: urls?.liveUrl ?? null,
-          staticUrl: urls?.staticUrl ?? null,
-          previewOrigin: urls?.origin ?? null,
-        });
+        return okResult(
+          {
+            ...rendered,
+            liveUrl: urls?.liveUrl ?? null,
+            staticUrl: urls?.staticUrl ?? null,
+            previewOrigin: urls?.origin ?? null,
+          },
+          `Prepared HTML preview (${rendered.totalBytes} bytes).`,
+        );
       } catch (err) {
         return errorResult(err instanceof Error ? err.message : String(err));
       }
@@ -1111,7 +1128,11 @@ async function main() {
     },
     async ({ path: rawPath, startLine, lineCount }) => {
       try {
-        return okResult(await renderTextFile(rawPath, { startLine, lineCount }));
+        const rendered = await renderTextFile(rawPath, { startLine, lineCount });
+        return okResult(
+          rendered,
+          `Rendered text lines ${rendered.startLine}-${rendered.endLine}/${rendered.totalLines} (${rendered.language}).`,
+        );
       } catch (err) {
         return errorResult(err instanceof Error ? err.message : String(err));
       }
@@ -1284,7 +1305,8 @@ async function main() {
     },
     async ({ path: rawPath }) => {
       try {
-        return okResult({ ...(await renderLegacyDocument(rawPath)) });
+        const rendered = await renderLegacyDocument(rawPath);
+        return okResult({ ...rendered }, `Rendered legacy document (${rendered.format}, ${rendered.pages.length} pages).`);
       } catch (err) {
         return errorResult(err instanceof Error ? err.message : String(err));
       }
@@ -1300,7 +1322,8 @@ async function main() {
     },
     async ({ path: rawPath }) => {
       try {
-        return okResult({ ...(await renderLegacyPpt(rawPath)) });
+        const rendered = await renderLegacyPpt(rawPath);
+        return okResult({ ...rendered }, `Rendered legacy PPT (${rendered.format}, ${rendered.slideCount} slides).`);
       } catch (err) {
         return errorResult(err instanceof Error ? err.message : String(err));
       }

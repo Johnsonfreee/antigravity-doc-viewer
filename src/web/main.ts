@@ -498,28 +498,42 @@ function renderTabs() {
   }
 }
 
-function renderOutline(items: OutlineNode[]) {
+const OUTLINE_INITIAL_LIMIT = 300;
+let currentOutlineItems: OutlineNode[] = [];
+let outlineExpanded = false;
+
+function renderOutline(items: OutlineNode[], opts: { resetExpanded?: boolean } = {}) {
+  currentOutlineItems = items;
+  if (opts.resetExpanded !== false) {
+    outlineExpanded = false;
+  }
   if (!items.length) {
     outlineListEl.innerHTML = `<div class="empty-hint">当前文档无目录大纲</div>`;
     return;
   }
   outlineListEl.innerHTML = '';
-  for (const item of items) {
+  const frag = document.createDocumentFragment();
+  const limit = outlineExpanded ? items.length : Math.min(items.length, OUTLINE_INITIAL_LIMIT);
+  for (let i = 0; i < limit; i++) {
+    const item = items[i];
     const btn = document.createElement('button');
     btn.className = 'outline-item';
+    btn.dataset.outlineIdx = String(i);
     btn.style.paddingLeft = `${8 + (item.level - 1) * 12}px`;
     btn.textContent = item.page ? `${item.title} (p.${item.page})` : item.title;
     btn.title = item.title;
-    btn.addEventListener('click', () => {
-      if (item.page && activePdfCtrl) activePdfCtrl.goToPage(item.page);
-      else if (item.page && activeSlideCtrl) activeSlideCtrl.goToSlide(item.page);
-      else if (item.id && activeDocxCtrl) activeDocxCtrl.scrollToHeading(item.id);
-      else if (item.id && activeLegacyDocCtrl) activeLegacyDocCtrl.scrollToHeading(item.id);
-      else if (item.id && activeSimpleCtrl?.scrollToHeading) activeSimpleCtrl.scrollToHeading(item.id);
-      if (isNarrowViewport()) setLeftDrawerOpen(false);
-    });
-    outlineListEl.appendChild(btn);
+    frag.appendChild(btn);
   }
+  if (items.length > limit) {
+    const expandBtn = document.createElement('button');
+    expandBtn.className = 'outline-item';
+    expandBtn.dataset.outlineExpand = '1';
+    expandBtn.style.paddingLeft = '8px';
+    expandBtn.style.color = 'var(--accent)';
+    expandBtn.textContent = `展开全部目录（共 ${items.length} 项）`;
+    frag.appendChild(expandBtn);
+  }
+  outlineListEl.appendChild(frag);
 }
 
 let pruneInFlight: Promise<void> | null = null;
@@ -2091,6 +2105,26 @@ function wireEvents() {
   $('#wt-discard-btn').addEventListener('click', () => void handleWorktreeDiscard());
 
   clearRecentBtnEl?.addEventListener('click', () => void clearRecentHistory());
+
+  outlineListEl.addEventListener('click', (e) => {
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+    if (target.closest('[data-outline-expand]')) {
+      outlineExpanded = true;
+      renderOutline(currentOutlineItems, { resetExpanded: false });
+      return;
+    }
+    const btn = target.closest<HTMLButtonElement>('button[data-outline-idx]');
+    if (!btn) return;
+    const item = currentOutlineItems[Number(btn.dataset.outlineIdx)];
+    if (!item) return;
+    if (item.page && activePdfCtrl) activePdfCtrl.goToPage(item.page);
+    else if (item.page && activeSlideCtrl) activeSlideCtrl.goToSlide(item.page);
+    else if (item.id && activeDocxCtrl) activeDocxCtrl.scrollToHeading(item.id);
+    else if (item.id && activeLegacyDocCtrl) activeLegacyDocCtrl.scrollToHeading(item.id);
+    else if (item.id && activeSimpleCtrl?.scrollToHeading) void activeSimpleCtrl.scrollToHeading(item.id);
+    if (isNarrowViewport()) setLeftDrawerOpen(false);
+  });
 
   document.querySelectorAll<HTMLButtonElement>('.drawer-tab').forEach((btn) => {
     btn.addEventListener('click', () => {
